@@ -1,0 +1,129 @@
+[
+    {
+        "fileHash": "sha256-6a1f2a9bcf9e0b7fd6e8640f11a15f4b086ce8a4d0fd7269b4441c2127570dc1",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Andy2k23/AnimeNexus",
+        "fileSize": 30589,
+        "status": 1,
+        "language": "ro",
+        "authors": [
+            "Andy2k23"
+        ],
+        "tvTypes": [
+            "Anime"
+        ],
+        "version": 3,
+        "internalName": "AnimeNexusProvider",
+        "description": "AnimeNexus (RO)",
+        "url": "https://raw.githubusercontent.com/Andy2k23/AnimeNexus/builds/AnimeNexusProvider.cs3",
+        "name": "AnimeNexusProvider"
+    },
+    {
+        "fileHash": "sha256-706fdbd029a334eb9c590f9b11f01ef22104d2be7561e5f92f7dedf0a59ab067",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Andy2k23/AnimeNexus",
+        "fileSize": 15649,
+        "status": 1,
+        "language": "en",
+        "authors": [
+            "Andy2k23"
+        ],
+        "tvTypes": [
+            "Anime",
+            "AnimeMovie",
+            "OVA"
+        ],
+        "version": 12,
+        "internalName": "AniWavesProvider",
+        "description": "AniWaves Anime Provider",
+        "url": "https://raw.githubusercontent.com/Andy2k23/AnimeNexus/builds/AniWavesProvider.cs3",
+        "name": "AniWavesProvider"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=desenflix.online&sz=%size%",
+        "fileHash": "sha256-6aedcaa2b8c31332ad5a5fe959da51ae2763560f41079602c0421d5f90777a83",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Andy2k23/AnimeNexus",
+        "fileSize": 14943,
+        "status": 3,
+        "language": "ro",
+        "authors": [
+            "Andy2k23"
+        ],
+        "tvTypes": [
+            "TvSeries",
+            "Movie",
+            "Cartoon",
+            "Anime"
+        ],
+        "version": 12,
+        "internalName": "DesenFlix",
+        "description": "Seriale, desene animate, filme dublate \u0219i anime de pe DesenFlix",
+        "url": "https://raw.githubusercontent.com/Andy2k23/AnimeNexus/builds/DesenFlix.cs3",
+        "name": "DesenFlix"
+    },
+    {
+        "iconUrl": "https://divxfilmeonlinehd.net/images/favicon-32-v1.png",
+        "fileHash": "sha256-5d21f912ce849ed44d31d7206e25f95112969975b8f0e00b5c6255fce5f58260",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Andy2k23/AnimeNexus",
+        "fileSize": 22577,
+        "status": 1,
+        "language": "ro",
+        "authors": [
+            "Andy2k23"
+        ],
+        "tvTypes": [
+            "Movie",
+            "TvSeries"
+        ],
+        "version": 10,
+        "internalName": "DivxFilmeOnlineProvider",
+        "description": "Filme \u0219i seriale online subtitrate \u00een rom\u00e2n\u0103 de pe DivXFilmeOnline",
+        "url": "https://raw.githubusercontent.com/Andy2k23/AnimeNexus/builds/DivxFilmeOnlineProvider.cs3",
+        "name": "DivxFilmeOnlineProvider"
+    },
+    {
+        "iconUrl": "https://upload.wikimedia.org/wikipedia/commons/2/2f/Korduene_Logo.png",
+        "fileHash": "sha256-800296fa8268958342fd3e92516082534bda91e51855b725d872959d0e75421f",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Andy2k23/AnimeNexus",
+        "fileSize": 7311,
+        "status": 1,
+        "language": "en",
+        "authors": [
+            "Cloudburst",
+            "Luna712"
+        ],
+        "tvTypes": [
+            "Movie"
+        ],
+        "version": 1,
+        "internalName": "ExampleProvider",
+        "description": "Lorem ipsum",
+        "url": "https://raw.githubusercontent.com/Andy2k23/AnimeNexus/builds/ExampleProvider.cs3",
+        "name": "ExampleProvider"
+    },
+    {
+        "iconUrl": "https://filmebro.com/favicon-192x192.png",
+        "fileHash": "sha256-f629c32ff74c02e8cc88701269759a26de79747ed80aa8f305f7684549779bbb",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Andy2k23/AnimeNexus",
+        "fileSize": 17455,
+        "status": 1,
+        "language": "ro",
+        "authors": [
+            "Andy2k23"
+        ],
+        "tvTypes": [
+            "Movie",
+            "TvSeries",
+            "Anime"
+        ],
+        "version": 4,
+        "internalName": "FilmeBroProvider",
+        "description": "Filme \u0219i seriale online subtitrate \u00een rom\u00e2n\u0103 de pe filmebro.com (necesit\u0103 StreamPlay pentru sursele Byse)",
+        "url": "https://raw.githubusercontent.com/Andy2k23/AnimeNexus/builds/FilmeBroProvider.cs3",
+        "name": "FilmeBroProvider"
+    }
+]
