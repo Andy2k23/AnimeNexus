@@ -1,9 +1,10 @@
 package com.example.divxfilmeonline
 
-import com.fasterxml.jackson.annotation.JsonProperty
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
 import com.lagradost.cloudstream3.utils.*
+import org.json.JSONArray
+import org.json.JSONObject
 import org.jsoup.nodes.Element
 
 class DivxFilmeOnlineProvider : MainAPI() {
@@ -88,7 +89,7 @@ class DivxFilmeOnlineProvider : MainAPI() {
         val poster = fixUrlNull(document.selectFirst("figure.poster img")?.attr("src"))
         val backdrop = fixUrlNull(document.selectFirst("meta[property=og:image]")?.attr("content"))
         val plot = document.selectFirst(".details-body > p")?.text()?.trim()
-        val rating = document.selectFirst(".rating span span")?.text()?.trim()?.toRatingInt()
+        val score = Score.from10(document.selectFirst(".rating span span")?.text()?.trim())
 
         val year = document.select(".meta dl").firstOrNull {
             it.selectFirst("dt")?.text()?.contains("An", ignoreCase = true) == true
@@ -125,7 +126,7 @@ class DivxFilmeOnlineProvider : MainAPI() {
                 this.backgroundPosterUrl = backdrop
                 this.plot = plot
                 this.year = year
-                this.rating = rating
+                this.score = score
                 this.tags = tags
                 addActors(actors)
             }
@@ -135,18 +136,12 @@ class DivxFilmeOnlineProvider : MainAPI() {
                 this.backgroundPosterUrl = backdrop
                 this.plot = plot
                 this.year = year
-                this.rating = rating
+                this.score = score
                 this.tags = tags
                 addActors(actors)
             }
         }
     }
-
-    data class PlayerItem(
-        @JsonProperty("name") val name: String? = null,
-        @JsonProperty("link") val link: String? = null,
-        @JsonProperty("error") val error: String? = null
-    )
 
     override suspend fun loadLinks(
         data: String,
@@ -167,19 +162,24 @@ class DivxFilmeOnlineProvider : MainAPI() {
             )
         ).text.trim()
 
-        val players = try {
+        val links = mutableListOf<String>()
+        try {
             if (response.startsWith("[")) {
-                AppUtils.parseJson<List<PlayerItem>>(response)
-            } else {
-                listOf(AppUtils.parseJson<PlayerItem>(response))
+                val arr = JSONArray(response)
+                for (i in 0 until arr.length()) {
+                    val link = arr.optJSONObject(i)?.optString("link")?.trim()
+                    if (!link.isNullOrBlank()) links.add(link)
+                }
+            } else if (response.startsWith("{")) {
+                val link = JSONObject(response).optString("link").trim()
+                if (link.isNotBlank()) links.add(link)
             }
-        } catch (e: Exception) {
-            emptyList()
+        } catch (_: Exception) {
+            return false
         }
 
         var found = false
-        players.forEach { item ->
-            val embedUrl = item.link?.trim()?.takeIf { it.isNotBlank() } ?: return@forEach
+        for (embedUrl in links) {
             val fixedUrl = if (embedUrl.startsWith("//")) "https:$embedUrl" else embedUrl
             if (loadExtractor(fixedUrl, data, subtitleCallback, callback)) {
                 found = true
