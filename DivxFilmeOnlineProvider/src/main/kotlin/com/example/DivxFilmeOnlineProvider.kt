@@ -6,6 +6,8 @@ import com.lagradost.cloudstream3.utils.*
 import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.nodes.Element
+import java.net.URI
+import java.net.URLDecoder
 
 class DivxFilmeOnlineProvider : MainAPI() {
     override var mainUrl = "https://divxfilmeonlinehd.net"
@@ -143,6 +145,96 @@ class DivxFilmeOnlineProvider : MainAPI() {
         }
     }
 
+    private suspend fun loadSubtitlesFromParam(embedUrl: String, subtitleCallback: (SubtitleFile) -> Unit) {
+        val subParam = Regex("""(?:sub\.info|subget)=([^&]+)""").find(embedUrl)?.groupValues?.getOrNull(1)
+            ?: return
+        val subJsonUrl = try {
+            URLDecoder.decode(subParam, "UTF-8")
+        } catch (_: Exception) {
+            subParam
+        }
+
+        try {
+            val jsonText = app.get(subJsonUrl, referer = mainUrl).text.trim()
+            if (jsonText.startsWith("[")) {
+                val arr = JSONArray(jsonText)
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val file = obj.optString("file").ifBlank { obj.optString("url") }.trim()
+                    val label = obj.optString("label").ifBlank { "Română" }.trim()
+                    if (file.startsWith("http")) {
+                        subtitleCallback.invoke(newSubtitleFile(label, file))
+                    }
+                }
+            } else if (jsonText.startsWith("{")) {
+                val obj = JSONObject(jsonText)
+                val file = obj.optString("file").ifBlank { obj.optString("url") }.trim()
+                val label = obj.optString("label").ifBlank { "Română" }.trim()
+                if (file.startsWith("http")) {
+                    subtitleCallback.invoke(newSubtitleFile(label, file))
+                }
+            }
+        } catch (_: Exception) {
+            // Ignoră dacă subtitrarea nu e disponibilă
+        }
+    }
+
+    private suspend fun extractFromEmbed(
+        embedUrl: String,
+        sourceName: String,
+        referer: String,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        val res = app.get(embedUrl, referer = referer)
+        var html = res.text
+        var currentUrl = res.url
+
+        // Filemoon folosește uneori un iframe intern în pagina embed
+        val innerIframe = Regex("""<iframe[^>]+src=["'](https?://[^"']+)["']""", RegexOption.IGNORE_CASE)
+            .find(html)?.groupValues?.getOrNull(1)
+        if (innerIframe != null && !innerIframe.contains("google") && !innerIframe.contains("facebook")) {
+            val innerRes = app.get(innerIframe, referer = currentUrl)
+            html = innerRes.text
+            currentUrl = innerRes.url
+        }
+
+        val origin = try {
+            val uri = URI(currentUrl)
+            "${uri.scheme}://${uri.host}/"
+        } catch (_: Exception) {
+            currentUrl
+        }
+
+        val candidates = mutableSetOf<String>()
+        val m3u8Regex = Regex("""https?://[^\s"'<>\\]+?\.m3u8[^\s"'<>\\]*""")
+
+        // 1. Caută direct în HTML (ex: Vidmoly)
+        m3u8Regex.findAll(html).forEach { candidates.add(it.value.replace("\\/", "/")) }
+
+        // 2. Dezarhivează scripturile packed (ex: Filemoon)
+        val packedRegex = Regex("""eval\(function\(p,a,c,k,e,[dr]\).*?\)\)""", RegexOption.DOT_MATCHES_ALL)
+        packedRegex.findAll(html).forEach { match ->
+            val unpacked = JsUnpacker(match.value).unpack() ?: return@forEach
+            m3u8Regex.findAll(unpacked).forEach { candidates.add(it.value.replace("\\/", "/")) }
+        }
+
+        var found = false
+        for (m3u8 in candidates) {
+            try {
+                M3u8Helper.generateM3u8(
+                    source = sourceName,
+                    streamUrl = m3u8,
+                    referer = origin
+                ).forEach { link ->
+                    callback.invoke(link)
+                    found = true
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return found
+    }
+
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -162,26 +254,40 @@ class DivxFilmeOnlineProvider : MainAPI() {
             )
         ).text.trim()
 
-        val links = mutableListOf<String>()
+        val players = mutableListOf<Pair<String, String>>()
         try {
             if (response.startsWith("[")) {
                 val arr = JSONArray(response)
                 for (i in 0 until arr.length()) {
-                    val link = arr.optJSONObject(i)?.optString("link")?.trim()
-                    if (!link.isNullOrBlank()) links.add(link)
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val link = obj.optString("link").trim()
+                    val name = obj.optString("name").ifBlank { obj.optString("key") }.ifBlank { "Server ${i + 1}" }
+                    if (link.isNotBlank()) players.add(name to link)
                 }
             } else if (response.startsWith("{")) {
-                val link = JSONObject(response).optString("link").trim()
-                if (link.isNotBlank()) links.add(link)
+                val obj = JSONObject(response)
+                val link = obj.optString("link").trim()
+                val name = obj.optString("name").ifBlank { "Server" }
+                if (link.isNotBlank()) players.add(name to link)
             }
         } catch (_: Exception) {
             return false
         }
 
         var found = false
-        for (embedUrl in links) {
-            val fixedUrl = if (embedUrl.startsWith("//")) "https:$embedUrl" else embedUrl
-            if (loadExtractor(fixedUrl, data, subtitleCallback, callback)) {
+        var subsLoaded = false
+
+        for ((serverName, rawUrl) in players) {
+            val fixedUrl = if (rawUrl.startsWith("//")) "https:$rawUrl" else rawUrl
+
+            if (!subsLoaded) {
+                loadSubtitlesFromParam(fixedUrl, subtitleCallback)
+                subsLoaded = true
+            }
+
+            if (extractFromEmbed(fixedUrl, serverName, data, callback)) {
+                found = true
+            } else if (loadExtractor(fixedUrl, data, subtitleCallback, callback)) {
                 found = true
             }
         }
