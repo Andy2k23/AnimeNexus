@@ -1,4 +1,4 @@
-package com.example // schimbă cu pachetul tău
+package com.example.divxfilmeonline
 
 import com.lagradost.cloudstream3.plugins.CloudstreamPlugin
 import com.lagradost.cloudstream3.plugins.Plugin
