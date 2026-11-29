@@ -4,13 +4,7 @@ cloudstream {
     language = "ro"
     description = "Filme și seriale online subtitrate în română de pe DivXFilmeOnline"
     authors = listOf("Andy2k23")
-    /**
-     * Status:
-     * 0: Down
-     * 1: Ok
-     * 2: Slow
-     * 3: Beta only
-     */
+
     status = 1
 
     tvTypes = listOf(
