@@ -292,44 +292,46 @@ class AnimeNexusProvider(private val prefs: SharedPreferences) : MainAPI() {
 
     override suspend fun load(url: String): LoadResponse {
         val cookies = getSessionCookies()
-        val initialDoc = getSeriesDoc(url, cookies)
+        val doc = getSeriesDoc(url, cookies)
 
-        // Merge inapoi pe "Serie anterioara" / "Serie precedenta" pana la Sezonul 1 real
-        var firstUrl = url
-        var firstDoc = initialDoc
+        // 1. Calculam numarul sezonului curent numarand pasii inapoi pe "Serie anterioara",
+        //    FARA sa inlocuim pagina curenta cu Sezonul 1.
+        var tempDoc = doc
         val visitedBack = mutableSetOf(url.trimEnd('/'))
         var stepsBack = 0
 
         while (stepsBack < 10) {
-            val prevEl = findInfoValueElement(firstDoc, "Serie anterioar")
-                ?: findInfoValueElement(firstDoc, "Serie precedent")
+            val prevEl = findInfoValueElement(tempDoc, "Serie anterioar")
+                ?: findInfoValueElement(tempDoc, "Serie precedent")
             val prevHref = prevEl?.selectFirst("a[href]")?.attr("href")?.let { fixUrl(it) } ?: break
             val normalized = prevHref.trimEnd('/')
             if (normalized in visitedBack) break
             visitedBack.add(normalized)
 
             try {
-                firstDoc = getSeriesDoc(prevHref, cookies)
-                firstUrl = prevHref
+                tempDoc = getSeriesDoc(prevHref, cookies)
                 stepsBack++
             } catch (_: Exception) {
                 break
             }
         }
 
-        val title = firstDoc.selectFirst("div.page-title h1, h1")?.text()?.trim() ?: "Necunoscut"
-        val poster = fixUrlNull(firstDoc.selectFirst("img.series-frame-image")?.attr("src"))
-        val malId = extractMalId(firstDoc)
+        val currentSeason = stepsBack + 1
 
-        val plot = findInfoValueElement(firstDoc, "Descriere")?.text()?.trim()
+        // 2. Metadatele si MAL ID-ul strict ale sezonului curent
+        val title = doc.selectFirst("div.page-title h1, h1")?.text()?.trim() ?: "Necunoscut"
+        val poster = fixUrlNull(doc.selectFirst("img.series-frame-image")?.attr("src"))
+        val malId = extractMalId(doc)
 
-        val genres = findInfoValueElement(firstDoc, "Genuri")?.text()
+        val plot = findInfoValueElement(doc, "Descriere")?.text()?.trim()
+
+        val genres = findInfoValueElement(doc, "Genuri")?.text()
             ?.split(",")
             ?.map { it.trim() }
             ?.filter { it.isNotBlank() }
             .orEmpty()
 
-        val themes = findInfoValueElement(firstDoc, "Teme")?.text()
+        val themes = findInfoValueElement(doc, "Teme")?.text()
             ?.split(",")
             ?.map { it.trim() }
             ?.filter { it.isNotBlank() }
@@ -337,56 +339,48 @@ class AnimeNexusProvider(private val prefs: SharedPreferences) : MainAPI() {
 
         val tags = (genres + themes).distinct()
 
-        val year = findInfoValueElement(firstDoc, "Data lans")?.text()
+        val year = findInfoValueElement(doc, "Data lans")?.text()
             ?.let { Regex("""\b(19\d{2}|20\d{2})\b""").find(it)?.value?.toIntOrNull() }
 
-        val duration = findInfoValueElement(firstDoc, "Durat")?.text()
+        val duration = findInfoValueElement(doc, "Durat")?.text()
             ?.let { Regex("""\d+""").find(it)?.value?.toIntOrNull() }
 
-        val recommendations = findInfoValueElement(firstDoc, "Serii alternative")
-            ?.select("a[href]")
-            ?.mapNotNull { a ->
-                val recTitle = a.text().trim()
-                val recHref = fixUrl(a.attr("href"))
-                if (recTitle.isNotBlank() && recHref.contains("/nexus/")) {
-                    newAnimeSearchResponse(recTitle, recHref, TvType.Anime)
-                } else {
-                    null
+        // 3. Episoadele strict ale acestui sezon, marcate cu numarul corect de sezon
+        val episodes = parseEpisodes(doc, seasonNumber = currentSeason)
+
+        // 4. Legaturi rapide catre Serie anterioara, Serie urmatoare si Serii alternative (cu poster din cache)
+        val relatedList = mutableListOf<SearchResponse>()
+        val addedUrls = mutableSetOf(url.trimEnd('/'))
+
+        fun addRelatedFromLabel(labelPrefix: String, tagPrefix: String = "") {
+            findInfoValueElement(doc, labelPrefix)
+                ?.select("a[href]")
+                ?.forEach { a ->
+                    val relHref = fixUrl(a.attr("href"))
+                    val normalized = relHref.trimEnd('/')
+                    val relTitle = a.text().trim()
+                    if (relTitle.isNotBlank() && relHref.contains("/nexus/") && normalized !in addedUrls) {
+                        addedUrls.add(normalized)
+                        val displayTitle = if (tagPrefix.isNotBlank()) "$tagPrefix $relTitle" else relTitle
+                        val slug = relHref.substringAfter("/nexus/anime/").substringBefore("/").trim()
+                        val relPoster = cachedSeries
+                            ?.firstOrNull { it.link.equals(slug, ignoreCase = true) }
+                            ?.picture
+                            ?.replace("http://", "https://")
+
+                        relatedList.add(
+                            newAnimeSearchResponse(displayTitle, relHref, TvType.Anime) {
+                                this.posterUrl = relPoster
+                            }
+                        )
+                    }
                 }
-            }
-            .orEmpty()
-
-        // Parcurge inainte de la Sezonul 1 real -> Sezonul 2, 3, 4...
-        val allEpisodes = mutableListOf<Episode>()
-        allEpisodes.addAll(parseEpisodes(firstDoc, seasonNumber = 1))
-
-        val visitedForward = mutableSetOf(firstUrl.trimEnd('/'))
-        var currentDoc = firstDoc
-        var seasonNum = 2
-
-        while (seasonNum <= 10) {
-            val nextHref = findInfoValueElement(currentDoc, "Serie urm")
-                ?.selectFirst("a[href]")
-                ?.attr("href")
-                ?.let { fixUrl(it) }
-                ?: break
-
-            val normalized = nextHref.trimEnd('/')
-            if (normalized in visitedForward) break
-            visitedForward.add(normalized)
-
-            try {
-                val nextDoc = getSeriesDoc(nextHref, cookies)
-                val nextEps = parseEpisodes(nextDoc, seasonNumber = seasonNum)
-                if (nextEps.isNotEmpty()) {
-                    allEpisodes.addAll(nextEps)
-                    seasonNum++
-                }
-                currentDoc = nextDoc
-            } catch (_: Exception) {
-                break
-            }
         }
+
+        addRelatedFromLabel("Serie anterioar", "[Anterior]")
+        addRelatedFromLabel("Serie precedent", "[Anterior]")
+        addRelatedFromLabel("Serie urm", "[Următor]")
+        addRelatedFromLabel("Serii alternative")
 
         return newAnimeLoadResponse(title, url, TvType.Anime) {
             this.posterUrl = poster
@@ -394,9 +388,9 @@ class AnimeNexusProvider(private val prefs: SharedPreferences) : MainAPI() {
             this.tags = tags
             this.year = year
             this.duration = duration
-            this.recommendations = recommendations
+            this.recommendations = relatedList
             addMalId(malId)
-            addEpisodes(DubStatus.Subbed, allEpisodes)
+            addEpisodes(DubStatus.Subbed, episodes)
         }
     }
 
