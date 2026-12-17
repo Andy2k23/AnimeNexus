@@ -2,7 +2,6 @@ package com.example.divxfilmeonline
 
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
-import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
 import org.json.JSONArray
 import org.json.JSONObject
@@ -195,7 +194,6 @@ class DivxFilmeOnlineProvider : MainAPI() {
             embedUrl
         }
 
-        // 1. Extragere rapidă din HTML / JsUnpacker (Vidmoly etc.)
         try {
             val res = app.get(
                 embedUrl,
@@ -238,38 +236,6 @@ class DivxFilmeOnlineProvider : MainAPI() {
             val unpacked = getAndUnpack(html)
             m3u8Regex.findAll(unpacked).forEach { candidates.add(it.value.replace("\\/", "/")) }
         } catch (_: Exception) {
-        }
-
-        // 2. Fallback cu WebViewResolver direct pe pagina divxfilmeonlinehd.net (păstrează iframe-ul real)
-        if (candidates.isEmpty()) {
-            try {
-                val resolver = WebViewResolver(
-                    interceptUrl = Regex("""(?:master|index)[^"' ]*\.m3u8"""),
-                    script = """
-                        (function() {
-                            let clicked = false;
-                            const timer = setInterval(() => {
-                                const playBtn = document.getElementById('player-play');
-                                if (playBtn && !clicked) {
-                                    clicked = true;
-                                    playBtn.click();
-                                    clearInterval(timer);
-                                }
-                            }, 800);
-                        })();
-                    """.trimIndent(),
-                    useOkhttp = false,
-                    timeout = 20_000L
-                )
-                val resolved = app.get(
-                    pageUrl,
-                    interceptor = resolver
-                )
-                if (resolved.url.contains(".m3u8")) {
-                    candidates.add(resolved.url)
-                }
-            } catch (_: Exception) {
-            }
         }
 
         var found = false
