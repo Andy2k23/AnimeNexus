@@ -240,11 +240,17 @@ class DivxFilmeOnlineProvider : MainAPI() {
         } catch (_: Exception) {
         }
 
-        // 2. Fallback cu WebViewResolver pentru Filemoon / Byse (x-captcha-token + AES-256-GCM)
+        // 2. Fallback cu WebViewResolver pentru Filemoon / Byse (challenge -> verify -> master.m3u8)
         if (candidates.isEmpty()) {
             try {
                 val resolver = WebViewResolver(
-                    interceptUrl = Regex("""\.m3u8"""),
+                    interceptUrl = Regex("""(?:master|index)[^"' ]*\.m3u8"""),
+                    script = """
+                        setInterval(() => {
+                            const btn = document.querySelector('button, .play, .vjs-big-play-button, [aria-label*="Play"]');
+                            if (btn) btn.click();
+                        }, 1000);
+                    """.trimIndent(),
                     useOkhttp = false,
                     timeout = 15_000L
                 )
@@ -325,16 +331,18 @@ class DivxFilmeOnlineProvider : MainAPI() {
             return false
         }
 
-        var found = false
-        var subsLoaded = false
-
-        for ((serverName, rawUrl) in players) {
+        // Încărcăm subtitrările o singură dată din primul link care are parametru de subtitrare
+        players.firstOrNull { (_, rawUrl) ->
+            rawUrl.contains("sub.info=") || rawUrl.contains("subget=")
+        }?.second?.let { rawUrl ->
             val fixedUrl = if (rawUrl.startsWith("//")) "https:$rawUrl" else rawUrl
+            loadSubtitlesFromParam(fixedUrl, subtitleCallback)
+        }
 
-            if (!subsLoaded) {
-                loadSubtitlesFromParam(fixedUrl, subtitleCallback)
-                subsLoaded = true
-            }
+        var found = false
+
+        players.amap { (serverName, rawUrl) ->
+            val fixedUrl = if (rawUrl.startsWith("//")) "https:$rawUrl" else rawUrl
 
             if (extractFromEmbed(fixedUrl, serverName, data, callback)) {
                 found = true
