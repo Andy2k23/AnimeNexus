@@ -1,17 +1,14 @@
 package com.example.divxfilmeonline
 
-import android.util.Base64
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
+import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
 import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.nodes.Element
 import java.net.URI
 import java.net.URLDecoder
-import javax.crypto.Cipher
-import javax.crypto.spec.GCMParameterSpec
-import javax.crypto.spec.SecretKeySpec
 
 class DivxFilmeOnlineProvider : MainAPI() {
     override var mainUrl = "https://divxfilmeonlinehd.net"
@@ -182,46 +179,6 @@ class DivxFilmeOnlineProvider : MainAPI() {
         }
     }
 
-    private fun decryptPlaybackV3(jsonText: String): String? {
-        return try {
-            val playback = JSONObject(jsonText).optJSONObject("playback") ?: return null
-            val ivStr = playback.optString("iv").takeIf { it.isNotBlank() } ?: return null
-            val payloadStr = playback.optString("payload").takeIf { it.isNotBlank() } ?: return null
-            val keyPartsArr = playback.optJSONArray("key_parts") ?: return null
-
-            val flags = Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP
-            val iv = Base64.decode(ivStr, flags)
-            val payload = Base64.decode(payloadStr, flags)
-
-            val realParts = mutableListOf<ByteArray>()
-            for (i in 0 until keyPartsArr.length()) {
-                val part = keyPartsArr.optString(i).trim()
-                if (part.isNotBlank()) {
-                    val decoded = Base64.decode(part, flags)
-                    if (decoded.size == 16) realParts.add(decoded)
-                }
-            }
-            if (realParts.size < 2) return null
-
-            val keyCandidates = listOf(
-                realParts[0] + realParts[1],
-                realParts[1] + realParts[0]
-            )
-
-            for (keyBytes in keyCandidates) {
-                try {
-                    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-                    cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), GCMParameterSpec(128, iv))
-                    return String(cipher.doFinal(payload), Charsets.UTF_8)
-                } catch (_: Exception) {
-                }
-            }
-            null
-        } catch (_: Exception) {
-            null
-        }
-    }
-
     private suspend fun extractFromEmbed(
         embedUrl: String,
         sourceName: String,
@@ -231,49 +188,24 @@ class DivxFilmeOnlineProvider : MainAPI() {
         val m3u8Regex = Regex("""https?://[^\s"'<>\\]+?\.m3u8[^\s"'<>\\]*""")
         val candidates = mutableSetOf<String>()
 
-        val embedOrigin = try {
+        var currentOrigin = try {
             val uri = URI(embedUrl)
             "${uri.scheme}://${uri.host}/"
         } catch (_: Exception) {
             embedUrl
         }
 
-        // 1. Încearcă API-ul Filemoon v3 (/api/videos/{code}/embed/playback) cu AES-256-GCM
-        val filemoonCode = Regex("""/e/([a-zA-Z0-9]+)""").find(embedUrl)?.groupValues?.getOrNull(1)
-        if (filemoonCode != null) {
-            try {
-                val apiUrl = "${embedOrigin.trimEnd('/')}/api/videos/$filemoonCode/embed/playback"
-                val apiRes = app.get(
-                    apiUrl,
-                    headers = mapOf(
-                        "Referer" to embedUrl,
-                        "Origin" to embedOrigin.trimEnd('/'),
-                        "X-Requested-With" to "XMLHttpRequest"
-                    )
-                ).text.trim()
-
-                if (apiRes.contains("\"playback\"")) {
-                    val decrypted = decryptPlaybackV3(apiRes)
-                    if (!decrypted.isNullOrBlank()) {
-                        m3u8Regex.findAll(decrypted).forEach {
-                            candidates.add(it.value.replace("\\/", "/"))
-                        }
-                    }
-                }
-            } catch (_: Exception) {
-            }
-        }
-
-        // 2. Fallback: parsează HTML-ul embed (Vidmoly / iframe-uri clasice / JsUnpacker)
-        var currentOrigin = embedOrigin
-        if (candidates.isEmpty()) {
-            val headers = mapOf(
-                "Referer" to referer,
-                "Sec-Fetch-Dest" to "iframe",
-                "Sec-Fetch-Mode" to "navigate",
-                "Sec-Fetch-Site" to "cross-site"
+        // 1. Extragere rapidă din HTML / JsUnpacker (Vidmoly etc.)
+        try {
+            val res = app.get(
+                embedUrl,
+                headers = mapOf(
+                    "Referer" to referer,
+                    "Sec-Fetch-Dest" to "iframe",
+                    "Sec-Fetch-Mode" to "navigate",
+                    "Sec-Fetch-Site" to "cross-site"
+                )
             )
-            val res = app.get(embedUrl, headers = headers)
             var html = res.text
             var currentUrl = res.url
 
@@ -305,6 +237,27 @@ class DivxFilmeOnlineProvider : MainAPI() {
 
             val unpacked = getAndUnpack(html)
             m3u8Regex.findAll(unpacked).forEach { candidates.add(it.value.replace("\\/", "/")) }
+        } catch (_: Exception) {
+        }
+
+        // 2. Fallback cu WebViewResolver pentru Filemoon / Byse (x-captcha-token + AES-256-GCM)
+        if (candidates.isEmpty()) {
+            try {
+                val resolver = WebViewResolver(
+                    interceptUrl = Regex("""\.m3u8"""),
+                    useOkhttp = false,
+                    timeout = 15_000L
+                )
+                val resolved = app.get(
+                    embedUrl,
+                    headers = mapOf("Referer" to referer),
+                    interceptor = resolver
+                )
+                if (resolved.url.contains(".m3u8")) {
+                    candidates.add(resolved.url)
+                }
+            } catch (_: Exception) {
+            }
         }
 
         var found = false
