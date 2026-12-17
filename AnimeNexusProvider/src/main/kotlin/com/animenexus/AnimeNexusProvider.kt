@@ -467,6 +467,37 @@ class AnimeNexusProvider(private val prefs: SharedPreferences) : MainAPI() {
         }
     }
 
+    private suspend fun extractMp4Upload(
+        embedUrl: String,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        val doc = app.get(
+            url = embedUrl,
+            referer = "$mainUrl/"
+        ).document
+
+        val videoUrl = doc.selectFirst("video[src]")?.attr("src")
+            ?.takeIf { it.isNotBlank() }
+            ?: Regex("""src="(https?://[^"]+\.mp4[^"]*)"""")
+                .find(doc.html())
+                ?.groupValues
+                ?.getOrNull(1)
+            ?: return false
+
+        callback.invoke(
+            newExtractorLink(
+                source = "Mp4Upload",
+                name = "Mp4Upload",
+                url = videoUrl,
+                type = ExtractorLinkType.VIDEO
+            ) {
+                this.referer = "https://www.mp4upload.com/"
+                this.quality = Qualities.Unknown.value
+            }
+        )
+        return true
+    }
+
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -483,11 +514,24 @@ class AnimeNexusProvider(private val prefs: SharedPreferences) : MainAPI() {
                 val raw = iframe.attr("data-src").ifBlank { iframe.attr("src") }.trim()
                 if (raw.isNotBlank()) fixUrl(raw) else null
             }
-            .distinct()
 
-        iframeUrls.amap { url ->
+        val mp4RegexUrls = Regex("""https?://(?:www\.)?mp4upload\.com/embed-[a-zA-Z0-9]+\.html""")
+            .findAll(doc.html())
+            .map { it.value }
+            .toList()
+
+        val allUrls = (iframeUrls + mp4RegexUrls).distinct()
+
+        allUrls.amap { url ->
             try {
-                loadExtractor(url, "$mainUrl/", subtitleCallback, callback)
+                if (url.contains("mp4upload.com", ignoreCase = true)) {
+                    val extracted = extractMp4Upload(url, callback)
+                    if (!extracted) {
+                        loadExtractor(url, "$mainUrl/", subtitleCallback, callback)
+                    }
+                } else {
+                    loadExtractor(url, "$mainUrl/", subtitleCallback, callback)
+                }
             } catch (_: Exception) {
             }
         }
