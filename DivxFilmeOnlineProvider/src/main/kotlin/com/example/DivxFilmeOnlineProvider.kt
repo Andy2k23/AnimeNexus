@@ -182,7 +182,7 @@ class DivxFilmeOnlineProvider : MainAPI() {
     private suspend fun extractFromEmbed(
         embedUrl: String,
         sourceName: String,
-        referer: String,
+        pageUrl: String,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         val m3u8Regex = Regex("""https?://[^\s"'<>\\]+?\.m3u8[^\s"'<>\\]*""")
@@ -200,7 +200,7 @@ class DivxFilmeOnlineProvider : MainAPI() {
             val res = app.get(
                 embedUrl,
                 headers = mapOf(
-                    "Referer" to referer,
+                    "Referer" to pageUrl,
                     "Sec-Fetch-Dest" to "iframe",
                     "Sec-Fetch-Mode" to "navigate",
                     "Sec-Fetch-Site" to "cross-site"
@@ -240,23 +240,29 @@ class DivxFilmeOnlineProvider : MainAPI() {
         } catch (_: Exception) {
         }
 
-        // 2. Fallback cu WebViewResolver pentru Filemoon / Byse (challenge -> verify -> master.m3u8)
+        // 2. Fallback cu WebViewResolver direct pe pagina divxfilmeonlinehd.net (păstrează iframe-ul real)
         if (candidates.isEmpty()) {
             try {
                 val resolver = WebViewResolver(
                     interceptUrl = Regex("""(?:master|index)[^"' ]*\.m3u8"""),
                     script = """
-                        setInterval(() => {
-                            const btn = document.querySelector('button, .play, .vjs-big-play-button, [aria-label*="Play"]');
-                            if (btn) btn.click();
-                        }, 1000);
+                        (function() {
+                            let clicked = false;
+                            const timer = setInterval(() => {
+                                const playBtn = document.getElementById('player-play');
+                                if (playBtn && !clicked) {
+                                    clicked = true;
+                                    playBtn.click();
+                                    clearInterval(timer);
+                                }
+                            }, 800);
+                        })();
                     """.trimIndent(),
                     useOkhttp = false,
-                    timeout = 15_000L
+                    timeout = 20_000L
                 )
                 val resolved = app.get(
-                    embedUrl,
-                    headers = mapOf("Referer" to referer),
+                    pageUrl,
                     interceptor = resolver
                 )
                 if (resolved.url.contains(".m3u8")) {
@@ -331,7 +337,6 @@ class DivxFilmeOnlineProvider : MainAPI() {
             return false
         }
 
-        // Încărcăm subtitrările o singură dată din primul link care are parametru de subtitrare
         players.firstOrNull { (_, rawUrl) ->
             rawUrl.contains("sub.info=") || rawUrl.contains("subget=")
         }?.second?.let { rawUrl ->
