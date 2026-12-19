@@ -165,10 +165,20 @@ class DesenFlixProvider : MainAPI() {
 
         if (!foundLink && (data.contains("byseraguci") || data.contains("byse."))) {
             try {
+                val clickScript = """
+                    setInterval(function() {
+                        var btn = document.querySelector('button, .play, .vjs-big-play-button, .jw-icon-display, [aria-label*="Play"], video');
+                        if (btn) btn.click();
+                    }, 500);
+                """.trimIndent()
+
                 val resolver = WebViewResolver(
-                    interceptUrl = Regex("""master\.m3u8"""),
-                    additionalUrls = listOf(Regex("""\.m3u8""")),
-                    userAgent = USER_AGENT
+                    interceptUrl = Regex("""\.m3u8"""),
+                    additionalUrls = listOf(Regex("""master\.m3u8""")),
+                    script = clickScript,
+                    userAgent = USER_AGENT,
+                    useOkhttp = false,
+                    timeout = 20_000L
                 )
 
                 val response = app.get(
@@ -185,7 +195,11 @@ class DesenFlixProvider : MainAPI() {
                     M3u8Helper.generateM3u8(
                         source = name,
                         streamUrl = m3u8Url,
-                        referer = streamReferer
+                        referer = streamReferer,
+                        headers = mapOf(
+                            "Referer" to streamReferer,
+                            "Origin" to streamReferer.trimEnd('/')
+                        )
                     ).forEach { link ->
                         foundLink = true
                         callback(link)
