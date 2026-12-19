@@ -72,10 +72,10 @@ class DesenFlixProvider : MainAPI() {
         val year = Regex("""\b(19|20)\d{2}\b""").find(kicker)?.value?.toIntOrNull()
 
         val chips = document.select(".dfx-media-chips span")
-        val rating = chips.firstOrNull()?.text()
+        val score = chips.firstOrNull()?.text()
             ?.replace("IMDb", "", ignoreCase = true)
             ?.trim()
-            ?.toRatingInt()
+            ?.let { Score.from10(it) }
 
         val tags = chips.getOrNull(1)?.text()
             ?.split(",")
@@ -128,7 +128,7 @@ class DesenFlixProvider : MainAPI() {
                 this.backgroundPosterUrl = backgroundPoster
                 this.plot = description
                 this.year = year
-                this.rating = rating
+                this.score = score
                 this.tags = tags
                 this.recommendations = recommendations
             }
@@ -143,7 +143,7 @@ class DesenFlixProvider : MainAPI() {
                 this.backgroundPosterUrl = backgroundPoster
                 this.plot = description
                 this.year = year
-                this.rating = rating
+                this.score = score
                 this.tags = tags
                 this.recommendations = recommendations
             }
@@ -158,13 +158,11 @@ class DesenFlixProvider : MainAPI() {
     ): Boolean {
         var foundLink = false
 
-        // 1. Încearcă mai întâi extractoarele standard din CloudStream (rapid, fără WebView)
         loadExtractor(data, "$mainUrl/", subtitleCallback) { link ->
             foundLink = true
             callback(link)
         }
 
-        // 2. Fallback cu WebViewResolver doar pentru Byse/byseraguci dacă nu a prins nimic nativ
         if (!foundLink && (data.contains("byseraguci") || data.contains("byse."))) {
             try {
                 val resolver = WebViewResolver(
@@ -194,7 +192,6 @@ class DesenFlixProvider : MainAPI() {
                     }
                 }
             } catch (_: Exception) {
-                // Evită blocarea sau crash-ul dacă WebView dă timeout
             }
         }
 
