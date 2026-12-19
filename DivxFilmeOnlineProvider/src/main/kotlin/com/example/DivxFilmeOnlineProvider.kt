@@ -255,6 +255,42 @@ class DivxFilmeOnlineProvider : MainAPI() {
         return found
     }
 
+    private suspend fun loadByseFallback(
+        embedUrl: String,
+        serverName: String,
+        referer: String,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        val isFilemoonOrByse = serverName.contains("filemoon", ignoreCase = true) ||
+            serverName.contains("byse", ignoreCase = true) ||
+            embedUrl.contains("filemoon", ignoreCase = true) ||
+            embedUrl.contains("byse", ignoreCase = true) ||
+            embedUrl.contains("kerapoxy", ignoreCase = true)
+
+        if (!isFilemoonOrByse) return false
+
+        val code = Regex("""/[ed]/([a-zA-Z0-9]+)""").find(embedUrl)?.groupValues?.getOrNull(1)
+            ?: return false
+
+        val mirrors = listOf(
+            "https://bysevepoin.com/e/$code",
+            "https://bysekoze.com/e/$code",
+            "https://filemoon.to/e/$code",
+            "https://filemoon.nl/e/$code"
+        )
+
+        var found = false
+        for (mirrorUrl in mirrors) {
+            if (found) break
+            loadExtractor(mirrorUrl, referer, subtitleCallback) { link ->
+                found = true
+                callback(link)
+            }
+        }
+        return found
+    }
+
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -318,6 +354,8 @@ class DivxFilmeOnlineProvider : MainAPI() {
             if (extractFromEmbed(fixedUrl, serverName, data, callback)) {
                 found = true
             } else if (loadExtractor(fixedUrl, data, subtitleCallback, callback)) {
+                found = true
+            } else if (loadByseFallback(fixedUrl, serverName, data, subtitleCallback, callback)) {
                 found = true
             }
         }
