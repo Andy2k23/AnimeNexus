@@ -180,16 +180,7 @@ class DesenFlixProvider : MainAPI() {
                             var f = document.getElementById('dfx-main-player');
                             if (f) {
                                 f.removeAttribute('loading');
-                                if (f.src !== '$safeEmbed') {
-                                    f.src = '$safeEmbed';
-                                }
-                            } else {
-                                var nf = document.createElement('iframe');
-                                nf.id = 'dfx-main-player';
-                                nf.src = '$safeEmbed';
-                                nf.style.width = '100%';
-                                nf.style.height = '500px';
-                                document.body.prepend(nf);
+                                if (f.src !== '$safeEmbed') f.src = '$safeEmbed';
                             }
                         }
                         forcePlayer();
@@ -199,11 +190,11 @@ class DesenFlixProvider : MainAPI() {
                 """.trimIndent()
 
                 val resolver = WebViewResolver(
-                    interceptUrl = Regex("""(master\.m3u8|index-.*\.m3u8|\.m3u8)"""),
+                    interceptUrl = Regex("""\.m3u8"""),
                     script = forceLoadScript,
                     userAgent = USER_AGENT,
                     useOkhttp = false,
-                    timeout = 30_000L
+                    timeout = 25_000L
                 )
 
                 val response = app.get(
@@ -213,6 +204,8 @@ class DesenFlixProvider : MainAPI() {
                 )
 
                 val m3u8Url = response.url
+                android.util.Log.d("DesenFlix", "WebView returned URL: $m3u8Url")
+
                 if (m3u8Url.contains(".m3u8")) {
                     val streamReferer = response.okhttpResponse.request.header("Referer")
                         ?: "https://bxpway.org/"
@@ -220,20 +213,26 @@ class DesenFlixProvider : MainAPI() {
                         ?.groupValues?.getOrNull(1)
                         ?: "https://bxpway.org"
 
-                    M3u8Helper.generateM3u8(
-                        source = name,
-                        streamUrl = m3u8Url,
-                        referer = streamReferer,
-                        headers = mapOf(
-                            "Referer" to streamReferer,
-                            "Origin" to streamOrigin
-                        )
-                    ).forEach { link ->
-                        foundLink = true
-                        callback(link)
-                    }
+                    callback.invoke(
+                        newExtractorLink(
+                            source = name,
+                            name = "$name (Byse)",
+                            url = m3u8Url,
+                            type = ExtractorLinkType.M3U8
+                        ) {
+                            this.referer = streamReferer
+                            this.quality = Qualities.Unknown.value
+                            this.headers = mapOf(
+                                "Referer" to streamReferer,
+                                "Origin" to streamOrigin,
+                                "User-Agent" to USER_AGENT
+                            )
+                        }
+                    )
+                    foundLink = true
                 }
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                android.util.Log.e("DesenFlix", "WebView error: ${e.message}", e)
             }
         }
 
