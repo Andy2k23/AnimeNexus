@@ -162,38 +162,45 @@ class DesenFlixProvider : MainAPI() {
 
         var foundLink = false
 
-        // 1. Încearcă extractoarele native (pentru Streamtape, Netu etc.)
         loadExtractor(embedUrl, "$mainUrl/", subtitleCallback) { link ->
             foundLink = true
             callback(link)
         }
 
-        // 2. Pentru Byse / byseraguci, deschide pagina desenflix.online în WebView ca să păstreze x-embed-origin
         if (!foundLink && (embedUrl.contains("byseraguci") || embedUrl.contains("byse."))) {
             try {
                 val safeEmbed = embedUrl.replace("'", "\\'")
-                val activateScript = """
+                val forceLoadScript = """
                     (function() {
-                        var done = false;
-                        setInterval(function() {
-                            if (done) return;
-                            var ep = document.querySelector('details.dfx-episode-card[data-src="$safeEmbed"]');
-                            if (ep) {
-                                var sum = ep.querySelector('summary');
-                                if (sum) sum.click(); else ep.click();
+                        function forcePlayer() {
+                            var accept = document.querySelector('.cmplz-accept');
+                            if (accept) accept.click();
+                            var overlay = document.querySelector('.dfx-player-activate');
+                            if (overlay) overlay.remove();
+                            var f = document.getElementById('dfx-main-player');
+                            if (f) {
+                                f.removeAttribute('loading');
+                                if (f.src !== '$safeEmbed') {
+                                    f.src = '$safeEmbed';
+                                }
+                            } else {
+                                var nf = document.createElement('iframe');
+                                nf.id = 'dfx-main-player';
+                                nf.src = '$safeEmbed';
+                                nf.style.width = '100%';
+                                nf.style.height = '500px';
+                                document.body.prepend(nf);
                             }
-                            var act = document.querySelector('.dfx-player-activate');
-                            if (act) {
-                                act.click();
-                                done = true;
-                            }
-                        }, 600);
+                        }
+                        forcePlayer();
+                        setTimeout(forcePlayer, 1000);
+                        setTimeout(forcePlayer, 2500);
                     })();
                 """.trimIndent()
 
                 val resolver = WebViewResolver(
-                    interceptUrl = Regex("""\.m3u8"""),
-                    script = activateScript,
+                    interceptUrl = Regex("""(master\.m3u8|index-.*\.m3u8|\.m3u8)"""),
+                    script = forceLoadScript,
                     userAgent = USER_AGENT,
                     useOkhttp = false,
                     timeout = 30_000L
