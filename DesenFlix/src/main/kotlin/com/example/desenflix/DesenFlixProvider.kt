@@ -3,6 +3,7 @@ package com.example.desenflix
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
+import org.json.JSONObject
 import org.jsoup.nodes.Element
 import java.net.URLEncoder
 
@@ -165,6 +166,22 @@ class DesenFlixProvider : MainAPI() {
 
         if (!foundLink && (data.contains("byseraguci") || data.contains("byse."))) {
             try {
+                val host = Regex("""^(https?://[^/]+)""").find(data)?.groupValues?.getOrNull(1)
+                    ?: "https://byseraguci.com"
+                val code = Regex("""/e/([a-zA-Z0-9]+)""").find(data)?.groupValues?.getOrNull(1)
+
+                var targetUrl = data
+                if (code != null) {
+                    val detailsText = app.get(
+                        url = "$host/api/videos/$code/embed/details",
+                        referer = data
+                    ).text
+                    val frameUrl = JSONObject(detailsText).optString("embed_frame_url")
+                    if (frameUrl.startsWith("http")) {
+                        targetUrl = frameUrl
+                    }
+                }
+
                 val clickScript = """
                     setInterval(function() {
                         var btn = document.querySelector('button, .play, .vjs-big-play-button, .jw-icon-display, [aria-label*="Play"], video');
@@ -182,15 +199,16 @@ class DesenFlixProvider : MainAPI() {
                 )
 
                 val response = app.get(
-                    url = data,
-                    referer = "$mainUrl/",
+                    url = targetUrl,
+                    referer = data,
                     interceptor = resolver
                 )
 
                 val m3u8Url = response.url
                 if (m3u8Url.contains(".m3u8")) {
-                    val streamReferer = response.okhttpResponse.request.header("Referer")
-                        ?: "https://bxpway.org/"
+                    val frameOrigin = Regex("""^(https?://[^/]+)""").find(targetUrl)?.groupValues?.getOrNull(1)
+                        ?: "https://bxpway.org"
+                    val streamReferer = "$frameOrigin/"
 
                     M3u8Helper.generateM3u8(
                         source = name,
@@ -198,7 +216,7 @@ class DesenFlixProvider : MainAPI() {
                         referer = streamReferer,
                         headers = mapOf(
                             "Referer" to streamReferer,
-                            "Origin" to streamReferer.trimEnd('/')
+                            "Origin" to frameOrigin
                         )
                     ).forEach { link ->
                         foundLink = true
