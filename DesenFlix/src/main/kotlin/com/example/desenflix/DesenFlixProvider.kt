@@ -3,7 +3,6 @@ package com.example.desenflix
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
-import org.json.JSONObject
 import org.jsoup.nodes.Element
 import java.net.URLEncoder
 
@@ -113,7 +112,7 @@ class DesenFlixProvider : MainAPI() {
                                 .ifEmpty { dataTitle }
 
                             episodes.add(
-                                newEpisode(embedUrl) {
+                                newEpisode("$url|$embedUrl") {
                                     this.name = cleanName
                                     this.season = currentSeason
                                     this.episode = epNum
@@ -139,7 +138,7 @@ class DesenFlixProvider : MainAPI() {
                 ?.trim()
                 ?: return null
 
-            newMovieLoadResponse(title, url, TvType.Movie, movieEmbed) {
+            newMovieLoadResponse(title, url, TvType.Movie, "$url|$movieEmbed") {
                 this.posterUrl = poster
                 this.backgroundPosterUrl = backgroundPoster
                 this.plot = description
@@ -157,58 +156,62 @@ class DesenFlixProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
+        val parts = data.split("|", limit = 2)
+        val pageUrl = parts.getOrNull(0)?.trim().orEmpty()
+        val embedUrl = parts.getOrNull(1)?.trim() ?: pageUrl
+
         var foundLink = false
 
-        loadExtractor(data, "$mainUrl/", subtitleCallback) { link ->
+        // 1. Încearcă extractoarele native (pentru Streamtape, Netu etc.)
+        loadExtractor(embedUrl, "$mainUrl/", subtitleCallback) { link ->
             foundLink = true
             callback(link)
         }
 
-        if (!foundLink && (data.contains("byseraguci") || data.contains("byse."))) {
+        // 2. Pentru Byse / byseraguci, deschide pagina desenflix.online în WebView ca să păstreze x-embed-origin
+        if (!foundLink && (embedUrl.contains("byseraguci") || embedUrl.contains("byse."))) {
             try {
-                val host = Regex("""^(https?://[^/]+)""").find(data)?.groupValues?.getOrNull(1)
-                    ?: "https://byseraguci.com"
-                val code = Regex("""/e/([a-zA-Z0-9]+)""").find(data)?.groupValues?.getOrNull(1)
-
-                var targetUrl = data
-                if (code != null) {
-                    val detailsText = app.get(
-                        url = "$host/api/videos/$code/embed/details",
-                        referer = data
-                    ).text
-                    val frameUrl = JSONObject(detailsText).optString("embed_frame_url")
-                    if (frameUrl.startsWith("http")) {
-                        targetUrl = frameUrl
-                    }
-                }
-
-                val clickScript = """
-                    setInterval(function() {
-                        var btn = document.querySelector('button, .play, .vjs-big-play-button, .jw-icon-display, [aria-label*="Play"], video');
-                        if (btn) btn.click();
-                    }, 500);
+                val safeEmbed = embedUrl.replace("'", "\\'")
+                val activateScript = """
+                    (function() {
+                        var done = false;
+                        setInterval(function() {
+                            if (done) return;
+                            var ep = document.querySelector('details.dfx-episode-card[data-src="$safeEmbed"]');
+                            if (ep) {
+                                var sum = ep.querySelector('summary');
+                                if (sum) sum.click(); else ep.click();
+                            }
+                            var act = document.querySelector('.dfx-player-activate');
+                            if (act) {
+                                act.click();
+                                done = true;
+                            }
+                        }, 600);
+                    })();
                 """.trimIndent()
 
                 val resolver = WebViewResolver(
                     interceptUrl = Regex("""\.m3u8"""),
-                    additionalUrls = listOf(Regex("""master\.m3u8""")),
-                    script = clickScript,
+                    script = activateScript,
                     userAgent = USER_AGENT,
                     useOkhttp = false,
-                    timeout = 20_000L
+                    timeout = 30_000L
                 )
 
                 val response = app.get(
-                    url = targetUrl,
-                    referer = data,
+                    url = pageUrl.ifEmpty { embedUrl },
+                    referer = "$mainUrl/",
                     interceptor = resolver
                 )
 
                 val m3u8Url = response.url
                 if (m3u8Url.contains(".m3u8")) {
-                    val frameOrigin = Regex("""^(https?://[^/]+)""").find(targetUrl)?.groupValues?.getOrNull(1)
+                    val streamReferer = response.okhttpResponse.request.header("Referer")
+                        ?: "https://bxpway.org/"
+                    val streamOrigin = Regex("""^(https?://[^/]+)""").find(streamReferer)
+                        ?.groupValues?.getOrNull(1)
                         ?: "https://bxpway.org"
-                    val streamReferer = "$frameOrigin/"
 
                     M3u8Helper.generateM3u8(
                         source = name,
@@ -216,7 +219,7 @@ class DesenFlixProvider : MainAPI() {
                         referer = streamReferer,
                         headers = mapOf(
                             "Referer" to streamReferer,
-                            "Origin" to frameOrigin
+                            "Origin" to streamOrigin
                         )
                     ).forEach { link ->
                         foundLink = true
