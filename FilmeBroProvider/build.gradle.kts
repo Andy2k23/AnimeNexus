@@ -13,5 +13,4 @@ cloudstream {
     )
 
     iconUrl = "https://filmebro.com/favicon-192x192.png"
-    isCrossPlatform = true
 }
