@@ -1,150 +1,164 @@
-package com.example.desenflix
+package com.example.filmebro
 
 import com.lagradost.cloudstream3.*
+import com.lagradost.cloudstream3.network.CloudflareKiller
 import com.lagradost.cloudstream3.utils.*
 import org.jsoup.nodes.Element
+import java.net.URLDecoder
 import java.net.URLEncoder
 
-class DesenFlixProvider : MainAPI() {
-    override var mainUrl = "https://desenflix.online"
-    override var name = "DesenFlix"
+class FilmeBroProvider : MainAPI() {
+    override var mainUrl = "https://filmebro.com"
+    override var name = "FilmeBro"
     override val hasMainPage = true
     override var lang = "ro"
+    override val hasDownloadSupport = true
     override val supportedTypes = setOf(
-        TvType.TvSeries,
         TvType.Movie,
-        TvType.Cartoon,
+        TvType.TvSeries,
         TvType.Anime
     )
 
+    private val cfKiller by lazy { CloudflareKiller() }
+
     override val mainPage = mainPageOf(
-        "$mainUrl/seriale/page/" to "Seriale",
-        "$mainUrl/filme-dublate/page/" to "Filme Dublate",
-        "$mainUrl/anime/page/" to "Anime"
+        "filme/" to "Cele mai noi filme",
+        "seriale/" to "Cele mai noi seriale",
+        "episod/" to "Cele mai noi episoade",
+        "gen/actiune/" to "Acțiune",
+        "gen/animatie/" to "Animație",
+        "gen/anime/" to "Anime",
+        "gen/comedie/" to "Comedie",
+        "gen/horror/" to "Horror",
+        "gen/sci-fi/" to "Sci-Fi",
+        "gen/thriller/" to "Thriller"
     )
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        val url = if (page == 1) request.data.removeSuffix("page/") else "${request.data}$page/"
-        val document = app.get(url).document
-        val home = document.select("a.dfx-pc").mapNotNull { it.toSearchResult() }
-        return newHomePageResponse(request.name, home)
+        val url = if (page <= 1) {
+            "$mainUrl/${request.data}"
+        } else {
+            "$mainUrl/${request.data}page/$page/"
+        }
+
+        val doc = app.get(url, interceptor = cfKiller).document
+        val items = doc.select("main article").mapNotNull { it.toSearchResult() }
+
+        return newHomePageResponse(
+            list = HomePageList(request.name, items),
+            hasNext = items.isNotEmpty()
+        )
     }
 
     private fun Element.toSearchResult(): SearchResponse? {
-        val href = fixUrlNull(this.attr("href")) ?: return null
-        val title = this.selectFirst(".dfx-pc-title")?.text()?.trim()
-            ?: this.selectFirst("img")?.attr("alt")?.trim()
-            ?: return null
-        val posterUrl = fixUrlNull(this.selectFirst("img")?.attr("src"))
+        val linkEl = this.selectFirst("h3 a") ?: this.selectFirst("figure a") ?: return null
+        val title = linkEl.text().trim().ifEmpty { linkEl.attr("title").trim() }
+        val href = fixUrlNull(linkEl.attr("href")) ?: return null
+        val posterUrl = fixUrlNull(
+            this.selectFirst("figure img")?.attr("src")
+                ?: this.selectFirst("figure img")?.attr("data-src")
+        )
+        val year = this.selectFirst("span[data-year]")?.attr("data-year")?.toIntOrNull()
+        val score = Score.from10(this.selectFirst("span[data-rating]")?.attr("data-rating"))
+        val dataType = this.selectFirst("span[data-type]")?.attr("data-type")?.lowercase()
 
-        return newTvSeriesSearchResponse(title, href, TvType.TvSeries) {
-            this.posterUrl = posterUrl
+        val isMovie = dataType == "film" || href.contains("/filme/")
+
+        return if (isMovie) {
+            newMovieSearchResponse(title, href, TvType.Movie) {
+                this.posterUrl = posterUrl
+                this.year = year
+                this.score = score
+            }
+        } else {
+            newTvSeriesSearchResponse(title, href, TvType.TvSeries) {
+                this.posterUrl = posterUrl
+                this.year = year
+                this.score = score
+            }
         }
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
-        val encodedQuery = URLEncoder.encode(query.trim(), "UTF-8")
-        val document = app.get("$mainUrl/?s=$encodedQuery").document
-        return document.select("a.dfx-pc").mapNotNull { it.toSearchResult() }
+        val encoded = URLEncoder.encode(query, "UTF-8").replace("+", "%20")
+
+        // 1. Ruta standard GET
+        val getDoc = app.get("$mainUrl/search/$encoded/", interceptor = cfKiller).document
+        val getResults = getDoc.select("main article").mapNotNull { it.toSearchResult() }
+        if (getResults.isNotEmpty()) return getResults
+
+        // 2. Fallback pe live-search AJAX
+        val ajaxPath = getDoc.selectFirst("#search-input")?.attr("mishka-post")
+            ?: "/wp-admin/admin-ajax.php?action=3c75c29632506d6b17567e52d291f92e&handler=t6RLpiKcSvawnEsMc1vhaq8yOq57ahmzptEDPANsNTk"
+
+        val ajaxDoc = app.post(
+            url = fixUrl(ajaxPath),
+            data = mapOf("search" to query),
+            headers = mapOf(
+                "Referer" to "$mainUrl/",
+                "Origin" to mainUrl,
+                "Accept" to "text/html, application/json"
+            ),
+            interceptor = cfKiller
+        ).document
+
+        return ajaxDoc.select("article").mapNotNull { it.toSearchResult() }
     }
 
     override suspend fun load(url: String): LoadResponse? {
-        val document = app.get(url).document
+        val doc = app.get(url, interceptor = cfKiller).document
+        val postSection = doc.selectFirst("section#post") ?: doc
 
-        val title = document.selectFirst(".dfx-media-head h2")?.text()?.trim()
-            ?: document.selectFirst("h1.entry-title")?.text()?.trim()
+        val seriesTitle = postSection.selectFirst("a[href*='/seriale/']")?.text()?.trim()
+        val pageTitle = postSection.selectFirst("h1")?.text()?.trim()
+            ?: doc.selectFirst("meta[property='og:title']")?.attr("content")?.trim()
             ?: return null
 
-        val poster = fixUrlNull(
-            document.selectFirst("meta[property=og:image]")?.attr("content")
-                ?: document.selectFirst(".dfx-media-poster img")?.attr("src")
-        )
+        val poster = fixUrlNull(postSection.selectFirst("figure img")?.attr("src"))
+        val backgroundPoster = fixUrlNull(postSection.selectFirst("div[data-gallery] img")?.attr("src")) ?: poster
+        val description = postSection.selectFirst("p")?.text()?.trim()
 
-        val backdropStyle = document.selectFirst(".dfx-media-backdrop")?.attr("style").orEmpty()
-        val backgroundPoster = Regex("""--dfx-media-backdrop-desktop:\s*url\(([^)]+)\)""")
-            .find(backdropStyle)
-            ?.groupValues?.getOrNull(1)
-            ?.trim('"', '\'', ' ')
+        val seasonContainers = doc.select("div[id^=season-]")
 
-        val description = document.selectFirst(".dfx-media-overview")?.text()?.trim()
-        val kicker = document.selectFirst(".dfx-media-kicker")?.text().orEmpty()
-        val year = Regex("""\b(19|20)\d{2}\b""").find(kicker)?.value?.toIntOrNull()
-
-        val chips = document.select(".dfx-media-chips span")
-        val score = chips.firstOrNull()?.text()
-            ?.replace("IMDb", "", ignoreCase = true)
-            ?.trim()
-            ?.let { Score.from10(it) }
-
-        val tags = chips.getOrNull(1)?.text()
-            ?.split(",")
-            ?.map { it.trim() }
-            ?.filter { it.isNotEmpty() }
-
-        val recommendations = document.select(".dfx-rel-grid a.dfx-pc")
-            .mapNotNull { it.toSearchResult() }
-
-        val episodeElements = document.select("#dfx-episodes details.dfx-episode-card")
-
-        return if (episodeElements.isNotEmpty()) {
+        return if (seasonContainers.isNotEmpty()) {
             val episodes = mutableListOf<Episode>()
-            var currentSeason = 1
 
-            document.select("#dfx-episodes > *").forEach { el ->
-                when {
-                    el.hasClass("dfx-episode-season") -> {
-                        currentSeason = Regex("""\d+""").find(el.text())?.value?.toIntOrNull()
-                            ?: currentSeason
-                    }
-                    el.hasClass("dfx-episode-card") -> {
-                        val embedUrl = el.attr("data-src").trim()
-                        if (embedUrl.isNotEmpty()) {
-                            val summaryText = el.selectFirst("summary")?.text()?.trim().orEmpty()
-                            val dataTitle = el.attr("data-title").trim()
-                            val epNum = Regex("""Episodul\s+(\d+)""", RegexOption.IGNORE_CASE)
-                                .find(summaryText.ifEmpty { dataTitle })
-                                ?.groupValues?.getOrNull(1)?.toIntOrNull()
+            seasonContainers.forEach { seasonDiv ->
+                val seasonNum = Regex("""season-(\d+)""").find(seasonDiv.id())
+                    ?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 1
 
-                            val cleanName = summaryText
-                                .replace(Regex("""^Episodul\s+\d+\s*[–-]\s*""", RegexOption.IGNORE_CASE), "")
-                                .trim()
-                                .ifEmpty { dataTitle }
+                seasonDiv.select("a[href]").forEachIndexed { idx, epLink ->
+                    val epUrl = fixUrl(epLink.attr("href"))
+                    val epTitle = epLink.selectFirst("h4")?.text()?.trim()
+                        ?: epLink.attr("title").trim()
+                    val epPoster = fixUrlNull(epLink.selectFirst("img")?.attr("src"))
+                    val epNum = Regex("""episodul[- ](\d+)""", RegexOption.IGNORE_CASE)
+                        .find(epTitle)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                        ?: Regex("""episodul-(\d+)""", RegexOption.IGNORE_CASE)
+                            .find(epUrl)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                        ?: (idx + 1)
 
-                            episodes.add(
-                                newEpisode("$url|$embedUrl") {
-                                    this.name = cleanName
-                                    this.season = currentSeason
-                                    this.episode = epNum
-                                }
-                            )
+                    episodes.add(
+                        newEpisode(epUrl) {
+                            this.name = epTitle
+                            this.season = seasonNum
+                            this.episode = epNum
+                            this.posterUrl = epPoster
                         }
-                    }
+                    )
                 }
             }
 
-            newTvSeriesLoadResponse(title, url, TvType.TvSeries, episodes) {
+            newTvSeriesLoadResponse(seriesTitle ?: pageTitle, url, TvType.TvSeries, episodes) {
                 this.posterUrl = poster
                 this.backgroundPosterUrl = backgroundPoster
                 this.plot = description
-                this.year = year
-                this.score = score
-                this.tags = tags
-                this.recommendations = recommendations
             }
         } else {
-            val movieEmbed = document.selectFirst("iframe#dfx-main-player")
-                ?.let { it.attr("data-dfx-player-src").ifEmpty { it.attr("src") } }
-                ?.trim()
-                ?: return null
-
-            newMovieLoadResponse(title, url, TvType.Movie, "$url|$movieEmbed") {
+            newMovieLoadResponse(pageTitle, url, TvType.Movie, url) {
                 this.posterUrl = poster
                 this.backgroundPosterUrl = backgroundPoster
                 this.plot = description
-                this.year = year
-                this.score = score
-                this.tags = tags
-                this.recommendations = recommendations
             }
         }
     }
@@ -155,36 +169,102 @@ class DesenFlixProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val parts = data.split("|", limit = 2)
-        val embedUrl = parts.getOrNull(1)?.trim() ?: parts.getOrNull(0)?.trim().orEmpty()
+        val doc = app.get(data, interceptor = cfKiller).document
 
-        var foundLink = false
+        val postId = doc.selectFirst("section#post")?.attr("data-post-id")
+            ?: Regex(""""post_id"\s*:\s*"([^"]+)"""").find(doc.html())?.groupValues?.getOrNull(1)
+            ?: return false
 
-        // 1. Încearcă URL-ul original
-        loadExtractor(embedUrl, "$mainUrl/", subtitleCallback) { link ->
-            foundLink = true
-            callback(link)
-        }
+        val ajaxPath = doc.selectFirst("button[data-player-play]")?.attr("mishka-post")
+            ?: "/wp-admin/admin-ajax.php?action=3c75c29632506d6b17567e52d291f92e&handler=-JK_ZGiWlMgeSvuRuh0trQ"
+        val ajaxUrl = fixUrl(ajaxPath)
 
-        // 2. Redirecționează mirror-urile Byse (byseraguci etc.) către extractoarele Byse/Bysekoze deja înregistrate
-        if (!foundLink && embedUrl.contains("byse", ignoreCase = true)) {
-            val code = Regex("""/e/([a-zA-Z0-9]+)""").find(embedUrl)?.groupValues?.getOrNull(1)
-            if (code != null) {
-                val mirrors = listOf(
-                    "https://bysevepoin.com/e/$code",
-                    "https://bysekoze.com/e/$code"
-                )
-                for (mirrorUrl in mirrors) {
-                    if (foundLink) break
-                    android.util.Log.d("DesenFlix", "Trying Byse mirror: $mirrorUrl")
-                    loadExtractor(mirrorUrl, "$mainUrl/", subtitleCallback) { link ->
-                        foundLink = true
-                        callback(link)
+        val serverIndices = doc.select("div.players-buttons button[data-player-index]")
+            .mapNotNull { it.attr("data-player-index").toIntOrNull() }
+            .ifEmpty { listOf(0, 1, 2) }
+
+        val addedSubs = mutableSetOf<String>()
+
+        serverIndices.amap { index ->
+            try {
+                val response = app.post(
+                    url = ajaxUrl,
+                    data = mapOf(
+                        "post_id" to postId,
+                        "player_index" to index.toString()
+                    ),
+                    headers = mapOf(
+                        "Referer" to data,
+                        "Origin" to mainUrl,
+                        "Accept" to "text/html, application/json"
+                    ),
+                    interceptor = cfKiller
+                ).document
+
+                val iframeSrc = response.selectFirst("iframe")?.attr("src")?.trim() ?: return@amap
+
+                // 1. Extrage subtitrarea .vtt / .srt dacă e pasată în URL (?sub=...)
+                Regex("""[?&]sub=([^&]+)""").find(iframeSrc)?.groupValues?.getOrNull(1)?.let { rawSub ->
+                    val subUrl = URLDecoder.decode(rawSub, "UTF-8")
+                    if (subUrl.startsWith("http") && addedSubs.add(subUrl)) {
+                        subtitleCallback.invoke(
+                            newSubtitleFile(
+                                lang = "Română",
+                                url = subUrl
+                            )
+                        )
                     }
                 }
+
+                // 2. Extracție directă pentru Vidmoly (.biz / .org / .to / .net)
+                if (iframeSrc.contains("vidmoly.", ignoreCase = true)) {
+                    val vidmolyHtml = app.get(
+                        url = iframeSrc,
+                        headers = mapOf("Referer" to "$mainUrl/")
+                    ).text
+
+                    val m3u8Url = Regex("""file\s*:\s*["'](https?://[^"']+\.m3u8[^"']*)["']""")
+                        .find(vidmolyHtml)?.groupValues?.getOrNull(1)
+
+                    if (!m3u8Url.isNullOrBlank()) {
+                        M3u8Helper.generateM3u8(
+                            source = "${this.name} - Vidmoly (Server ${index + 1})",
+                            streamUrl = m3u8Url,
+                            referer = iframeSrc.substringBefore("/embed-") + "/"
+                        ).forEach(callback)
+                        return@amap
+                    }
+                }
+
+                // 3. Încearcă URL-ul original prin extractoarele globale (StreamPlay etc.)
+                var foundLink = false
+                loadExtractor(iframeSrc, "$mainUrl/", subtitleCallback) { link ->
+                    foundLink = true
+                    callback(link)
+                }
+
+                // 4. Redirecționează mirror-urile Byse (byselapuix.com etc.) către extractoarele Bysevepoin/Bysekoze
+                if (!foundLink && (iframeSrc.contains("byse", ignoreCase = true) || iframeSrc.contains("bxpway", ignoreCase = true))) {
+                    val code = Regex("""/e/([a-zA-Z0-9]+)""").find(iframeSrc)?.groupValues?.getOrNull(1)
+                    if (code != null) {
+                        val mirrors = listOf(
+                            "https://bysevepoin.com/e/$code",
+                            "https://bysekoze.com/e/$code"
+                        )
+                        for (mirrorUrl in mirrors) {
+                            if (foundLink) break
+                            loadExtractor(mirrorUrl, "$mainUrl/", subtitleCallback) { link ->
+                                foundLink = true
+                                callback(link)
+                            }
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                e.printStackTrace()
             }
         }
 
-        return foundLink
+        return true
     }
 }
