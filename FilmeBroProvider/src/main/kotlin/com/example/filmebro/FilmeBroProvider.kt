@@ -2,7 +2,6 @@ package com.example.filmebro
 
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.network.CloudflareKiller
-import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
 import org.jsoup.nodes.Element
 import java.net.URLDecoder
@@ -237,45 +236,28 @@ class FilmeBroProvider : MainAPI() {
                     }
                 }
 
-                // 3. Încearcă direct extractoarele globale (StreamPlay etc.)
-                var extracted = loadExtractor(iframeSrc, "$mainUrl/", subtitleCallback, callback)
-
-                // 4. Normalizare pentru oglinzile Byse (ex: byselapuix.com -> byse.sx / filemoon.sx)
-                if (!extracted && (iframeSrc.contains("byse", ignoreCase = true) || iframeSrc.contains("bxpway", ignoreCase = true))) {
-                    val path = iframeSrc.substringAfter("://").substringAfter("/", "")
-                    if (path.isNotBlank()) {
-                        extracted = loadExtractor("https://byse.sx/$path", "$mainUrl/", subtitleCallback, callback)
-                        if (!extracted) {
-                            extracted = loadExtractor("https://filemoon.sx/$path", "$mainUrl/", subtitleCallback, callback)
-                        }
-                    }
+                // 3. Încearcă URL-ul original prin extractoarele globale (StreamPlay etc.)
+                var foundLink = false
+                loadExtractor(iframeSrc, "$mainUrl/", subtitleCallback) { link ->
+                    foundLink = true
+                    callback(link)
                 }
 
-                // 5. Fallback pe WebViewResolver dacă tot nu a fost rezolvat
-                if (!extracted) {
-                    val resolver = WebViewResolver(
-                        interceptUrl = Regex("""(\.m3u8|\.mp4|master\.txt)""", RegexOption.IGNORE_CASE),
-                        additionalUrls = listOf(Regex("""\.vtt(\?|$)""", RegexOption.IGNORE_CASE)),
-                        timeout = 15_000L
-                    )
-                    val resolved = app.get(
-                        url = iframeSrc,
-                        referer = "$mainUrl/",
-                        interceptor = resolver
-                    )
-                    val streamUrl = resolved.url
-                    if (streamUrl.contains(".m3u8", ignoreCase = true) || streamUrl.contains(".mp4", ignoreCase = true)) {
-                        callback.invoke(
-                            newExtractorLink(
-                                source = this.name,
-                                name = "${this.name} (Server ${index + 1})",
-                                url = streamUrl,
-                                type = if (streamUrl.contains(".m3u8", ignoreCase = true)) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
-                            ) {
-                                this.referer = iframeSrc
-                                this.quality = Qualities.Unknown.value
-                            }
+                // 4. Redirecționează mirror-urile Byse (byselapuix.com etc.) către extractoarele Bysevepoin/Bysekoze
+                if (!foundLink && (iframeSrc.contains("byse", ignoreCase = true) || iframeSrc.contains("bxpway", ignoreCase = true))) {
+                    val code = Regex("""/e/([a-zA-Z0-9]+)""").find(iframeSrc)?.groupValues?.getOrNull(1)
+                    if (code != null) {
+                        val mirrors = listOf(
+                            "https://bysevepoin.com/e/$code",
+                            "https://bysekoze.com/e/$code"
                         )
+                        for (mirrorUrl in mirrors) {
+                            if (foundLink) break
+                            loadExtractor(mirrorUrl, "$mainUrl/", subtitleCallback) { link ->
+                                foundLink = true
+                                callback(link)
+                            }
+                        }
                     }
                 }
             } catch (e: Exception) {
