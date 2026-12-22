@@ -98,7 +98,7 @@ class FilmeBroProvider : MainAPI() {
             headers = mapOf(
                 "Referer" to "$mainUrl/",
                 "Origin" to mainUrl,
-                "X-Requested-With" to "XMLHttpRequest"
+                "Accept" to "text/html, application/json"
             ),
             interceptor = cfKiller
         ).document
@@ -187,72 +187,88 @@ class FilmeBroProvider : MainAPI() {
         val addedSubs = mutableSetOf<String>()
 
         serverIndices.amap { index ->
-            val response = app.post(
-                url = ajaxUrl,
-                data = mapOf(
-                    "post_id" to postId,
-                    "player_index" to index.toString()
-                ),
-                headers = mapOf(
-                    "Referer" to data,
-                    "Origin" to mainUrl,
-                    "X-Requested-With" to "XMLHttpRequest"
-                ),
-                interceptor = cfKiller
-            ).document
+            try {
+                val response = app.post(
+                    url = ajaxUrl,
+                    data = mapOf(
+                        "post_id" to postId,
+                        "player_index" to index.toString()
+                    ),
+                    headers = mapOf(
+                        "Referer" to data,
+                        "Origin" to mainUrl,
+                        "Accept" to "text/html, application/json"
+                    ),
+                    interceptor = cfKiller
+                ).document
 
-            val iframeSrc = response.selectFirst("iframe")?.attr("src")?.trim() ?: return@amap
+                val iframeSrc = response.selectFirst("iframe")?.attr("src")?.trim() ?: return@amap
 
-            // 1. Extrage subtitrarea .vtt / .srt dacă e pasată în URL (?sub=...)
-            Regex("""[?&]sub=([^&]+)""").find(iframeSrc)?.groupValues?.getOrNull(1)?.let { rawSub ->
-                val subUrl = URLDecoder.decode(rawSub, "UTF-8")
-                if (subUrl.startsWith("http") && addedSubs.add(subUrl)) {
-                    subtitleCallback.invoke(
-                        newSubtitleFile(
-                            lang = "Română",
-                            url = subUrl
+                // 1. Extrage subtitrarea .vtt / .srt dacă e pasată în URL (?sub=...)
+                Regex("""[?&]sub=([^&]+)""").find(iframeSrc)?.groupValues?.getOrNull(1)?.let { rawSub ->
+                    val subUrl = URLDecoder.decode(rawSub, "UTF-8")
+                    if (subUrl.startsWith("http") && addedSubs.add(subUrl)) {
+                        subtitleCallback.invoke(
+                            newSubtitleFile(
+                                lang = "Română",
+                                url = subUrl
+                            )
                         )
-                    )
+                    }
                 }
-            }
 
-            // 2. Încearcă direct extractoarele globale (inclusiv StreamPlay pentru Byse / Vidmoly)
-            var extracted = loadExtractor(iframeSrc, data, subtitleCallback, callback)
+                // 2. Extracție directă pentru Vidmoly (.biz / .org / .to / .net)
+                if (iframeSrc.contains("vidmoly.", ignoreCase = true)) {
+                    val vidmolyHtml = app.get(
+                        url = iframeSrc,
+                        headers = mapOf("Referer" to "$mainUrl/")
+                    ).text
 
-            // 3. Dacă e oglindă Vidmoly (.biz / .org) și nu a prins-o direct, normalizează la .to fără query
-            if (!extracted && iframeSrc.contains("vidmoly.", ignoreCase = true)) {
-                val cleanVidmoly = iframeSrc
-                    .substringBefore("?")
-                    .replace(Regex("""vidmoly\.[a-z]+""", RegexOption.IGNORE_CASE), "vidmoly.to")
-                extracted = loadExtractor(cleanVidmoly, data, subtitleCallback, callback)
-            }
+                    val m3u8Url = Regex("""file\s*:\s*["'](https?://[^"']+\.m3u8[^"']*)["']""")
+                        .find(vidmolyHtml)?.groupValues?.getOrNull(1)
 
-            // 4. Fallback pe WebViewResolver dacă niciun extractor global nu a rezolvat link-ul
-            if (!extracted) {
-                val resolver = WebViewResolver(
-                    interceptUrl = Regex("""\.(m3u8|mp4)(\?|$)"""),
-                    additionalUrls = listOf(Regex("""\.vtt(\?|$)""")),
-                    timeout = 15_000L
-                )
-                val resolved = app.get(
-                    url = iframeSrc,
-                    referer = "$mainUrl/",
-                    interceptor = resolver
-                )
-                val streamUrl = resolved.url
-                if (streamUrl.contains(".m3u8") || streamUrl.contains(".mp4")) {
-                    callback.invoke(
-                        newExtractorLink(
-                            source = this.name,
-                            name = "${this.name} (Server ${index + 1})",
-                            url = streamUrl,
-                            type = if (streamUrl.contains(".m3u8")) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
-                        ) {
-                            this.referer = iframeSrc
-                            this.quality = Qualities.Unknown.value
-                        }
-                    )
+                    if (!m3u8Url.isNullOrBlank()) {
+                        M3u8Helper.generateM3u8(
+                            source = "${this.name} - Vidmoly (Server ${index + 1})",
+                            streamUrl = m3u8Url,
+                            referer = iframeSrc.substringBefore("/embed-") + "/"
+                        ).forEach(callback)
+                        return@amap
+                    }
                 }
+
+                // 3. Încearcă extractoarele globale (inclusiv StreamPlay pentru Byse)
+                val extracted = loadExtractor(iframeSrc, "$mainUrl/", subtitleCallback, callback)
+
+                // 4. Fallback pe WebViewResolver dacă nu a fost rezolvat
+                if (!extracted) {
+                    val resolver = WebViewResolver(
+                        interceptUrl = Regex("""(\.m3u8|\.mp4|master\.txt)""", RegexOption.IGNORE_CASE),
+                        additionalUrls = listOf(Regex("""\.vtt(\?|$)""", RegexOption.IGNORE_CASE)),
+                        timeout = 15_000L
+                    )
+                    val resolved = app.get(
+                        url = iframeSrc,
+                        referer = "$mainUrl/",
+                        interceptor = resolver
+                    )
+                    val streamUrl = resolved.url
+                    if (streamUrl.contains(".m3u8", ignoreCase = true) || streamUrl.contains(".mp4", ignoreCase = true)) {
+                        callback.invoke(
+                            newExtractorLink(
+                                source = this.name,
+                                name = "${this.name} (Server ${index + 1})",
+                                url = streamUrl,
+                                type = if (streamUrl.contains(".m3u8", ignoreCase = true)) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
+                            ) {
+                                this.referer = iframeSrc
+                                this.quality = Qualities.Unknown.value
+                            }
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                e.printStackTrace()
             }
         }
 
