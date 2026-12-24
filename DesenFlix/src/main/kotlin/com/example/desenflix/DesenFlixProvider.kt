@@ -1,7 +1,6 @@
 package com.example.desenflix
 
 import com.lagradost.cloudstream3.*
-import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
 import org.jsoup.nodes.Element
 import java.net.URLEncoder
@@ -157,40 +156,31 @@ class DesenFlixProvider : MainAPI() {
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         val parts = data.split("|", limit = 2)
-        val pageUrl = parts.getOrNull(0)?.trim().orEmpty().ifEmpty { "$mainUrl/" }
         val embedUrl = parts.getOrNull(1)?.trim() ?: parts.getOrNull(0)?.trim().orEmpty()
 
         var foundLink = false
 
-        // 1. Încearcă extractorul standard
+        // 1. Încearcă URL-ul original
         loadExtractor(embedUrl, "$mainUrl/", subtitleCallback) { link ->
             foundLink = true
             callback(link)
         }
 
-        // 2. Fallback WebViewResolver cu Referer corect pentru Byse (trece de blocarea de domeniu)
-        if (!foundLink && embedUrl.isNotEmpty()) {
-            android.util.Log.d("DesenFlix", "Trying WebViewResolver on: $embedUrl")
-            val resolver = WebViewResolver(
-                interceptUrl = Regex("""\.m3u8"""),
-                useOkhttp = false,
-                timeout = 15_000L
-            )
-            val response = app.get(
-                embedUrl,
-                headers = mapOf("Referer" to pageUrl),
-                interceptor = resolver
-            )
-            val m3u8Url = response.url
-            if (m3u8Url.contains(".m3u8", ignoreCase = true)) {
-                android.util.Log.d("DesenFlix", "WebViewResolver found: $m3u8Url")
-                M3u8Helper.generateM3u8(
-                    source = name,
-                    streamUrl = m3u8Url,
-                    referer = embedUrl
-                ).forEach { link ->
-                    foundLink = true
-                    callback(link)
+        // 2. Redirecționează mirror-urile Byse (byseraguci etc.) către extractoarele Byse/Bysekoze deja înregistrate
+        if (!foundLink && embedUrl.contains("byse", ignoreCase = true)) {
+            val code = Regex("""/e/([a-zA-Z0-9]+)""").find(embedUrl)?.groupValues?.getOrNull(1)
+            if (code != null) {
+                val mirrors = listOf(
+                    "https://bysevepoin.com/e/$code",
+                    "https://bysekoze.com/e/$code"
+                )
+                for (mirrorUrl in mirrors) {
+                    if (foundLink) break
+                    android.util.Log.d("DesenFlix", "Trying Byse mirror: $mirrorUrl")
+                    loadExtractor(mirrorUrl, "$mainUrl/", subtitleCallback) { link ->
+                        foundLink = true
+                        callback(link)
+                    }
                 }
             }
         }
