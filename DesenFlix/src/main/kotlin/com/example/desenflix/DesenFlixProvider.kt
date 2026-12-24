@@ -168,8 +168,7 @@ class DesenFlixProvider : MainAPI() {
             callback(link)
         }
 
-        // 2. Încarcă pagina reală desenflix.online în WebView și injectează iframe-ul Byse
-        // astfel încât Byse să primească x-embed-origin / x-embed-referer reale și să genereze x-captcha-token
+        // 2. Încarcă pagina desenflix.online în WebView și injectează iframe-ul Byse cu referrerpolicy corect
         if (!foundLink && embedUrl.isNotEmpty()) {
             try {
                 val safeEmbed = embedUrl.replace("'", "\\'")
@@ -179,11 +178,11 @@ class DesenFlixProvider : MainAPI() {
                         (function() {
                             if (window.__dfxInjected) return;
                             window.__dfxInjected = true;
-                            document.body.innerHTML = '<iframe src="$safeEmbed" style="position:fixed;inset:0;width:100vw;height:100vh;border:0;" allow="autoplay; fullscreen" allowfullscreen></iframe>';
+                            document.body.innerHTML = '<iframe src="$safeEmbed" referrerpolicy="strict-origin-when-cross-origin" style="position:fixed;inset:0;width:100vw;height:100vh;border:0;" allow="autoplay; fullscreen; encrypted-media" allowfullscreen></iframe>';
                         })();
                     """.trimIndent(),
                     useOkhttp = false,
-                    timeout = 20_000L
+                    timeout = 25_000L
                 )
 
                 val response = app.get(pageUrl, interceptor = resolver)
@@ -193,10 +192,14 @@ class DesenFlixProvider : MainAPI() {
                 if (streamUrl.contains(".m3u8", ignoreCase = true) ||
                     streamUrl.contains("master.txt", ignoreCase = true)
                 ) {
+                    val m3u8Referer = response.headers["Referer"]
+                        ?: response.headers["referer"]
+                        ?: "https://ahetxy.org/"
+
                     M3u8Helper.generateM3u8(
                         source = name,
                         streamUrl = streamUrl,
-                        referer = response.headers["Referer"] ?: "$mainUrl/"
+                        referer = m3u8Referer
                     ).forEach { link ->
                         foundLink = true
                         callback(link)
