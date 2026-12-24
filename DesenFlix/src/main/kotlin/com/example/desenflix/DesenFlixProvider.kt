@@ -160,57 +160,51 @@ class DesenFlixProvider : MainAPI() {
         val pageUrl = parts.getOrNull(0)?.trim().orEmpty().ifEmpty { "$mainUrl/" }
         val embedUrl = parts.getOrNull(1)?.trim() ?: parts.getOrNull(0)?.trim().orEmpty()
 
-        android.util.Log.d("DesenFlix", "TEST START | page=$pageUrl | embed=$embedUrl")
+        var foundLink = false
 
-        // 1. Test rapid HTTP cu Referer
-        try {
-            val testRes = app.get(embedUrl, headers = mapOf("Referer" to "$mainUrl/"))
-            val body = testRes.text
-            val isBlocked = body.contains("not allowed", ignoreCase = true) ||
-                body.contains("Încorporare blocată", ignoreCase = true)
-            android.util.Log.d(
-                "DesenFlix",
-                "HTTP TEST | code=${testRes.code} | blocked=$isBlocked | len=${body.length}"
-            )
-        } catch (e: Exception) {
-            android.util.Log.e("DesenFlix", "HTTP TEST ERROR: ${e.message}")
+        // 1. Încearcă extractorul standard (pentru alte servere non-Byse)
+        loadExtractor(embedUrl, "$mainUrl/", subtitleCallback) { link ->
+            foundLink = true
+            callback(link)
         }
 
-        // 2. Test WebViewResolver cu Referer + auto-click pe player
-        var foundLink = false
-        try {
-            val resolver = WebViewResolver(
-                interceptUrl = Regex("""(\.m3u8|master\.txt)"""),
-                script = """
-                    setInterval(function() {
-                        var btn = document.querySelector('button, .play-button, .vjs-big-play-button, video');
-                        if (btn) btn.click();
-                    }, 1000);
-                """.trimIndent(),
-                useOkhttp = false,
-                timeout = 15_000L
-            )
-            val response = app.get(
-                embedUrl,
-                headers = mapOf("Referer" to "$mainUrl/"),
-                interceptor = resolver
-            )
-            android.util.Log.d("DesenFlix", "WEBVIEW RESULT URL: ${response.url}")
+        // 2. Încarcă pagina reală desenflix.online în WebView și injectează iframe-ul Byse
+        // astfel încât Byse să primească x-embed-origin / x-embed-referer reale și să genereze x-captcha-token
+        if (!foundLink && embedUrl.isNotEmpty()) {
+            try {
+                val safeEmbed = embedUrl.replace("'", "\\'")
+                val resolver = WebViewResolver(
+                    interceptUrl = Regex("""(\.m3u8|master\.txt)"""),
+                    script = """
+                        (function() {
+                            if (window.__dfxInjected) return;
+                            window.__dfxInjected = true;
+                            document.body.innerHTML = '<iframe src="$safeEmbed" style="position:fixed;inset:0;width:100vw;height:100vh;border:0;" allow="autoplay; fullscreen" allowfullscreen></iframe>';
+                        })();
+                    """.trimIndent(),
+                    useOkhttp = false,
+                    timeout = 20_000L
+                )
 
-            if (response.url.contains(".m3u8", ignoreCase = true) ||
-                response.url.contains("master.txt", ignoreCase = true)
-            ) {
-                M3u8Helper.generateM3u8(
-                    source = name,
-                    streamUrl = response.url,
-                    referer = embedUrl
-                ).forEach { link ->
-                    foundLink = true
-                    callback(link)
+                val response = app.get(pageUrl, interceptor = resolver)
+                val streamUrl = response.url
+                android.util.Log.d("DesenFlix", "WebView intercepted: $streamUrl")
+
+                if (streamUrl.contains(".m3u8", ignoreCase = true) ||
+                    streamUrl.contains("master.txt", ignoreCase = true)
+                ) {
+                    M3u8Helper.generateM3u8(
+                        source = name,
+                        streamUrl = streamUrl,
+                        referer = response.headers["Referer"] ?: "$mainUrl/"
+                    ).forEach { link ->
+                        foundLink = true
+                        callback(link)
+                    }
                 }
+            } catch (e: Exception) {
+                android.util.Log.e("DesenFlix", "WebView error: ${e.message}")
             }
-        } catch (e: Exception) {
-            android.util.Log.e("DesenFlix", "WEBVIEW ERROR: ${e.message}")
         }
 
         return foundLink
