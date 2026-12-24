@@ -1,6 +1,7 @@
 package com.example.desenflix
 
 import com.lagradost.cloudstream3.*
+import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
 import org.jsoup.nodes.Element
 import java.net.URLEncoder
@@ -156,33 +157,60 @@ class DesenFlixProvider : MainAPI() {
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         val parts = data.split("|", limit = 2)
+        val pageUrl = parts.getOrNull(0)?.trim().orEmpty().ifEmpty { "$mainUrl/" }
         val embedUrl = parts.getOrNull(1)?.trim() ?: parts.getOrNull(0)?.trim().orEmpty()
 
-        var foundLink = false
+        android.util.Log.d("DesenFlix", "TEST START | page=$pageUrl | embed=$embedUrl")
 
-        // 1. Încearcă URL-ul original
-        loadExtractor(embedUrl, "$mainUrl/", subtitleCallback) { link ->
-            foundLink = true
-            callback(link)
+        // 1. Test rapid HTTP cu Referer
+        try {
+            val testRes = app.get(embedUrl, headers = mapOf("Referer" to "$mainUrl/"))
+            val body = testRes.text
+            val isBlocked = body.contains("not allowed", ignoreCase = true) ||
+                body.contains("Încorporare blocată", ignoreCase = true)
+            android.util.Log.d(
+                "DesenFlix",
+                "HTTP TEST | code=${testRes.code} | blocked=$isBlocked | len=${body.length}"
+            )
+        } catch (e: Exception) {
+            android.util.Log.e("DesenFlix", "HTTP TEST ERROR: ${e.message}")
         }
 
-        // 2. Redirecționează mirror-urile Byse (byseraguci etc.) către extractoarele Byse/Bysekoze deja înregistrate
-        if (!foundLink && embedUrl.contains("byse", ignoreCase = true)) {
-            val code = Regex("""/e/([a-zA-Z0-9]+)""").find(embedUrl)?.groupValues?.getOrNull(1)
-            if (code != null) {
-                val mirrors = listOf(
-                    "https://bysevepoin.com/e/$code",
-                    "https://bysekoze.com/e/$code"
-                )
-                for (mirrorUrl in mirrors) {
-                    if (foundLink) break
-                    android.util.Log.d("DesenFlix", "Trying Byse mirror: $mirrorUrl")
-                    loadExtractor(mirrorUrl, "$mainUrl/", subtitleCallback) { link ->
-                        foundLink = true
-                        callback(link)
-                    }
+        // 2. Test WebViewResolver cu Referer + auto-click pe player
+        var foundLink = false
+        try {
+            val resolver = WebViewResolver(
+                interceptUrl = Regex("""(\.m3u8|master\.txt)"""),
+                script = """
+                    setInterval(function() {
+                        var btn = document.querySelector('button, .play-button, .vjs-big-play-button, video');
+                        if (btn) btn.click();
+                    }, 1000);
+                """.trimIndent(),
+                useOkhttp = false,
+                timeout = 15_000L
+            )
+            val response = app.get(
+                embedUrl,
+                headers = mapOf("Referer" to "$mainUrl/"),
+                interceptor = resolver
+            )
+            android.util.Log.d("DesenFlix", "WEBVIEW RESULT URL: ${response.url}")
+
+            if (response.url.contains(".m3u8", ignoreCase = true) ||
+                response.url.contains("master.txt", ignoreCase = true)
+            ) {
+                M3u8Helper.generateM3u8(
+                    source = name,
+                    streamUrl = response.url,
+                    referer = embedUrl
+                ).forEach { link ->
+                    foundLink = true
+                    callback(link)
                 }
             }
+        } catch (e: Exception) {
+            android.util.Log.e("DesenFlix", "WEBVIEW ERROR: ${e.message}")
         }
 
         return foundLink
