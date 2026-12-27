@@ -1,10 +1,23 @@
 package com.example.desenflix
 
+import android.util.Base64
 import com.lagradost.cloudstream3.*
-import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
 import org.jsoup.nodes.Element
+import java.math.BigInteger
+import java.net.URI
 import java.net.URLEncoder
+import java.security.KeyPairGenerator
+import java.security.Signature
+import java.security.interfaces.ECPublicKey
+import java.security.spec.ECGenParameterSpec
+import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
 class DesenFlixProvider : MainAPI() {
     override var mainUrl = "https://desenflix.online"
@@ -157,59 +170,351 @@ class DesenFlixProvider : MainAPI() {
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         val parts = data.split("|", limit = 2)
-        val pageUrl = parts.getOrNull(0)?.trim().orEmpty().ifEmpty { "$mainUrl/" }
         val embedUrl = parts.getOrNull(1)?.trim() ?: parts.getOrNull(0)?.trim().orEmpty()
+        if (embedUrl.isEmpty()) return false
 
         var foundLink = false
 
-        // 1. Încearcă extractorul standard (pentru alte servere non-Byse)
-        loadExtractor(embedUrl, "$mainUrl/", subtitleCallback) { link ->
+        // 1. Extractor nativ Byse (cu Domain Lock + Attestation + PoW + AES-256-GCM)
+        if (extractByseNative(embedUrl, callback)) {
             foundLink = true
-            callback(link)
         }
 
-        // 2. Încarcă pagina desenflix.online în WebView și injectează iframe-ul Byse cu referrerpolicy corect
-        if (!foundLink && embedUrl.isNotEmpty()) {
-            try {
-                val safeEmbed = embedUrl.replace("'", "\\'")
-                val resolver = WebViewResolver(
-                    interceptUrl = Regex("""(\.m3u8|master\.txt)"""),
-                    script = """
-                        (function() {
-                            if (window.__dfxInjected) return;
-                            window.__dfxInjected = true;
-                            document.body.innerHTML = '<iframe src="$safeEmbed" referrerpolicy="strict-origin-when-cross-origin" style="position:fixed;inset:0;width:100vw;height:100vh;border:0;" allow="autoplay; fullscreen; encrypted-media" allowfullscreen></iframe>';
-                        })();
-                    """.trimIndent(),
-                    useOkhttp = false,
-                    timeout = 25_000L
-                )
-
-                val response = app.get(pageUrl, interceptor = resolver)
-                val streamUrl = response.url
-                android.util.Log.d("DesenFlix", "WebView intercepted: $streamUrl")
-
-                if (streamUrl.contains(".m3u8", ignoreCase = true) ||
-                    streamUrl.contains("master.txt", ignoreCase = true)
-                ) {
-                    val m3u8Referer = response.headers["Referer"]
-                        ?: response.headers["referer"]
-                        ?: "https://ahetxy.org/"
-
-                    M3u8Helper.generateM3u8(
-                        source = name,
-                        streamUrl = streamUrl,
-                        referer = m3u8Referer
-                    ).forEach { link ->
-                        foundLink = true
-                        callback(link)
-                    }
-                }
-            } catch (e: Exception) {
-                android.util.Log.e("DesenFlix", "WebView error: ${e.message}")
+        // 2. Fallback pe extractorii standard (pentru alte servere non-Byse)
+        if (!foundLink) {
+            loadExtractor(embedUrl, "$mainUrl/", subtitleCallback) { link ->
+                foundLink = true
+                callback(link)
             }
         }
 
         return foundLink
     }
+
+    // ==================== BYSE NATIVE EXTRACTOR ====================
+
+    private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+    private val ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+    private suspend fun extractByseNative(
+        embedUrl: String,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        return try {
+            val uri = URI(embedUrl)
+            val embedOrigin = "${uri.scheme}://${uri.host}"
+            val code = Regex("""/(?:e|d|v)/([a-zA-Z0-9]+)""").find(uri.path)?.groupValues?.getOrNull(1)
+                ?: return false
+
+            val baseHeaders = mapOf(
+                "User-Agent" to ua,
+                "Accept" to "application/json, text/plain, */*",
+                "Referer" to embedUrl,
+                "Origin" to embedOrigin,
+                "x-embed-origin" to "desenflix.online",
+                "x-embed-referer" to "$mainUrl/"
+            )
+
+            // 1. Details -> aflăm domeniul real de API (ex: https://ahetxy.org)
+            val detailsResp = app.get(
+                "$embedOrigin/api/videos/$code/embed/details",
+                headers = baseHeaders
+            )
+            val detailsJson = JSONObject(detailsResp.text)
+            val frameUrl = detailsJson.optString("embed_frame_url").ifEmpty { embedUrl }
+            val apiUri = URI(frameUrl)
+            val apiOrigin = "${apiUri.scheme}://${apiUri.host}"
+
+            val apiHeaders = mapOf(
+                "User-Agent" to ua,
+                "Accept" to "application/json, text/plain, */*",
+                "Referer" to frameUrl,
+                "Origin" to apiOrigin,
+                "x-embed-origin" to "desenflix.online",
+                "x-embed-referer" to "$mainUrl/"
+            )
+
+            // 2. Challenge -> nonce pentru semnare ECDSA
+            val challengeResp = app.post(
+                "$apiOrigin/api/videos/access/challenge",
+                headers = apiHeaders,
+                requestBody = "{}".toRequestBody(jsonMediaType)
+            )
+            val challengeJson = JSONObject(challengeResp.text)
+            val challengeId = challengeJson.getString("challenge_id")
+            val nonce = challengeJson.getString("nonce")
+
+            // 3. Attest -> semnăm nonce-ul cu o cheie EC P-256 și primim fingerprint-ul
+            val keyPairGen = KeyPairGenerator.getInstance("EC")
+            keyPairGen.initialize(ECGenParameterSpec("secp256r1"))
+            val keyPair = keyPairGen.generateKeyPair()
+            val pubKey = keyPair.public as ECPublicKey
+
+            val sigInstance = Signature.getInstance("SHA256withECDSA")
+            sigInstance.initSign(keyPair.private)
+            sigInstance.update(nonce.toByteArray(Charsets.UTF_8))
+            val rawSig = derToP1363(sigInstance.sign())
+
+            val publicJwk = JSONObject().apply {
+                put("kty", "EC")
+                put("crv", "P-256")
+                put("x", b64UrlEncode(toFixed32Bytes(pubKey.w.affineX)))
+                put("y", b64UrlEncode(toFixed32Bytes(pubKey.w.affineY)))
+            }
+
+            val attestBody = JSONObject().apply {
+                put("viewer_id", "")
+                put("device_id", "")
+                put("challenge_id", challengeId)
+                put("nonce", nonce)
+                put("signature", b64UrlEncode(rawSig))
+                put("public_key", publicJwk)
+                put("client", JSONObject().apply {
+                    put("user_agent", ua)
+                    put("platform", "Windows")
+                    put("pixel_ratio", 1)
+                    put("screen_width", 1920)
+                    put("screen_height", 1080)
+                    put("color_depth", 24)
+                    put("languages", JSONArray(listOf("en-US", "en", "ro")))
+                    put("timezone", "Europe/Bucharest")
+                    put("hardware_concurrency", 8)
+                    put("device_memory", 8)
+                    put("touch_points", 0)
+                    put("pointer_type", "fine,hover")
+                    put("environment", JSONObject().apply {
+                        put("wd", "false")
+                        put("gl", 0)
+                        put("pt", 0)
+                        put("pf", "Win32")
+                        put("ow", 1920)
+                        put("oh", 1040)
+                        put("av", true)
+                        put("sc", true)
+                    })
+                })
+                put("storage", JSONObject())
+                put("attributes", JSONObject().apply { put("entropy", "high") })
+            }
+
+            val attestResp = app.post(
+                "$apiOrigin/api/videos/access/attest",
+                headers = apiHeaders,
+                requestBody = attestBody.toString().toRequestBody(jsonMediaType)
+            )
+            val attestJson = JSONObject(attestResp.text)
+            val fingerprintObj = JSONObject().apply {
+                put("token", attestJson.getString("token"))
+                put("viewer_id", attestJson.getString("viewer_id"))
+                put("device_id", attestJson.getString("device_id"))
+                put("confidence", attestJson.optDouble("confidence", 0.9))
+            }
+
+            // 4. Captcha -> luăm pow_nonce, pow_difficulty, pow_token
+            val captchaResp = app.get(
+                "$apiOrigin/api/videos/$code/embed/captcha",
+                headers = apiHeaders
+            )
+            val captchaJson = JSONObject(captchaResp.text)
+            val powNonce = captchaJson.getString("pow_nonce")
+            val powDifficulty = captchaJson.getInt("pow_difficulty")
+            val powToken = captchaJson.getString("pow_token")
+
+            // 5. Rezolvăm Proof-of-Work (algoritmul din pow-DTx9PzuT.js)
+            val solution = solveBysePow(powNonce, powDifficulty) ?: return false
+
+            // 6. Verify -> obținem x-captcha-token
+            val verifyBody = JSONObject().apply {
+                put("pow_token", powToken)
+                put("solution", solution)
+                put("fingerprint", fingerprintObj)
+            }
+            val verifyResp = app.post(
+                "$apiOrigin/api/videos/$code/embed/captcha/verify",
+                headers = apiHeaders,
+                requestBody = verifyBody.toString().toRequestBody(jsonMediaType)
+            )
+            val captchaToken = JSONObject(verifyResp.text).getString("token")
+
+            // 7. Playback -> cerem payload-ul criptat AES-256-GCM
+            val playbackHeaders = apiHeaders + mapOf("x-captcha-token" to captchaToken)
+            val playbackBody = JSONObject().apply {
+                put("fingerprint", fingerprintObj)
+            }
+            val playbackResp = app.post(
+                "$apiOrigin/api/videos/$code/embed/playback",
+                headers = playbackHeaders,
+                requestBody = playbackBody.toString().toRequestBody(jsonMediaType)
+            )
+            val playbackObj = JSONObject(playbackResp.text).getJSONObject("playback")
+
+            // 8. Decriptăm AES-256-GCM și scoatem master.m3u8
+            val decrypted = decryptBysePlayback(playbackObj) ?: return false
+            val m3u8Url = Regex("""https?://[^"'\s\\]+\.m3u8[^"'\s\\]*""")
+                .find(decrypted)?.value?.replace("\\/", "/")
+                ?: return false
+
+            var emitted = false
+            M3u8Helper.generateM3u8(
+                source = name,
+                streamUrl = m3u8Url,
+                referer = "$apiOrigin/"
+            ).forEach { link ->
+                emitted = true
+                callback(link)
+            }
+            emitted
+        } catch (e: Exception) {
+            android.util.Log.e("DesenFlix", "Byse native error: ${e.message}")
+            false
+        }
+    }
+
+    private fun decryptBysePlayback(playback: JSONObject): String? {
+        val iv = b64UrlDecode(playback.getString("iv"))
+        val payload = b64UrlDecode(playback.getString("payload"))
+        val keyPartsJson = playback.getJSONArray("key_parts")
+
+        val decodedParts = (0 until keyPartsJson.length()).map {
+            b64UrlDecode(keyPartsJson.getString(it))
+        }
+
+        // Cele 2 părți de câte 16 bytes formează cheia AES-256 (32 bytes)
+        val sixteenByteParts = decodedParts.filter { it.size == 16 }
+        val candidates = mutableListOf<ByteArray>()
+        if (sixteenByteParts.size >= 2) {
+            candidates.add(sixteenByteParts[0] + sixteenByteParts[1])
+            candidates.add(sixteenByteParts[1] + sixteenByteParts[0])
+        }
+        // Fallback: primele 2 părți concatenate (dacă structura e diferită)
+        if (decodedParts.size >= 2 && decodedParts[0].size + decodedParts[1].size == 32) {
+            candidates.add(decodedParts[0] + decodedParts[1])
+        }
+
+        for (key in candidates) {
+            try {
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, iv))
+                return String(cipher.doFinal(payload), Charsets.UTF_8)
+            } catch (_: Exception) {
+                // Încearcă următoarea combinație
+            }
+        }
+        return null
+    }
+
+    private fun solveBysePow(nonce: String, difficulty: Int): String? {
+        if (difficulty <= 0) return "0"
+        val prefixLen = nonce.length + 1
+        val buf = ByteArray(prefixLen + 16)
+        for (i in nonce.indices) buf[i] = (nonce[i].code and 0xFF).toByte()
+        buf[prefixLen - 1] = ':'.code.toByte()
+
+        val state = IntArray(512)
+        val out = IntArray(8)
+
+        for (counter in 0 until 2_000_000) {
+            val numStr = counter.toString()
+            for (j in numStr.indices) buf[prefixLen + j] = numStr[j].code.toByte()
+            bysePowHash(buf, prefixLen + numStr.length, state, out)
+            if (countLeadingZeroBits(out) >= difficulty) {
+                return numStr
+            }
+        }
+        return null
+    }
+
+    private fun bysePowHash(input: ByteArray, len: Int, ue: IntArray, out: IntArray) {
+        var r = 1779033703
+        var n = -1150833019
+        var o = 1013904242
+        var s = -1521486534
+
+        for (a in 0 until len + 8) {
+            if (a < len) {
+                r += (input[a].toInt() and 0xFF)
+                r = (r shl 7) or (r ushr 25)
+            }
+            r += n; s = s xor r; s = (s shl 16) or (s ushr 16)
+            o += s; n = n xor o; n = (n shl 12) or (n ushr 20)
+            r += n; s = s xor r; s = (s shl 8) or (s ushr 24)
+            o += s; n = n xor o; n = (n shl 7) or (n ushr 25)
+        }
+
+        for (a in 0 until 512) {
+            r += n; s = s xor r; s = (s shl 16) or (s ushr 16)
+            o += s; n = n xor o; n = (n shl 12) or (n ushr 20)
+            r += n; s = s xor r; s = (s shl 8) or (s ushr 24)
+            o += s; n = n xor o; n = (n shl 7) or (n ushr 25)
+            ue[a] = r xor o
+        }
+
+        for (pass in 0 until 2) {
+            for (l in 0 until 512) {
+                var h = ue[l] + ue[ue[l] and 511]
+                h = (h shl 13) or (h ushr 19)
+                h = h xor (ue[(l + 1) and 511] * -1640531535)
+                ue[l] = h
+                r = r xor h
+                r += n; s = s xor r; s = (s shl 16) or (s ushr 16)
+                o += s; n = n xor o; n = (n shl 12) or (n ushr 20)
+                r += n; s = s xor r; s = (s shl 8) or (s ushr 24)
+                o += s; n = n xor o; n = (n shl 7) or (n ushr 25)
+            }
+        }
+
+        for (a in 0 until 8) {
+            r += n; s = s xor r; s = (s shl 16) or (s ushr 16)
+            o += s; n = n xor o; n = (n shl 12) or (n ushr 20)
+            r += n; s = s xor r; s = (s shl 8) or (s ushr 24)
+            o += s; n = n xor o; n = (n shl 7) or (n ushr 25)
+            var l = r
+            val h = a * 64
+            for (g in 0 until 64) {
+                val m = ue[h + g]
+                l += m
+                l = (l shl 5) or (l ushr 27)
+                l = l xor (m * -2048144777)
+            }
+            out[a] = l xor o
+        }
+    }
+
+    private fun countLeadingZeroBits(words: IntArray): Int {
+        var total = 0
+        for (w in words) {
+            if (w == 0) {
+                total += 32
+            } else {
+                return total + Integer.numberOfLeadingZeros(w)
+            }
+        }
+        return total
+    }
+
+    private fun derToP1363(der: ByteArray): ByteArray {
+        var offset = 2
+        if (der[1].toInt() and 0x80 != 0) offset += (der[1].toInt() and 0x7F)
+        val rLen = der[offset + 1].toInt() and 0xFF
+        val rBytes = der.copyOfRange(offset + 2, offset + 2 + rLen)
+        offset += 2 + rLen
+        val sLen = der[offset + 1].toInt() and 0xFF
+        val sBytes = der.copyOfRange(offset + 2, offset + 2 + sLen)
+        return toFixed32Bytes(BigInteger(1, rBytes)) + toFixed32Bytes(BigInteger(1, sBytes))
+    }
+
+    private fun toFixed32Bytes(value: BigInteger): ByteArray {
+        val raw = value.toByteArray()
+        return when {
+            raw.size == 32 -> raw
+            raw.size > 32 -> raw.copyOfRange(raw.size - 32, raw.size)
+            else -> ByteArray(32 - raw.size) + raw
+        }
+    }
+
+    private fun b64UrlEncode(bytes: ByteArray): String =
+        Base64.encodeToString(bytes, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+
+    private fun b64UrlDecode(str: String): ByteArray =
+        Base64.decode(str, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
 }
