@@ -222,6 +222,7 @@ class DesenFlixProvider : MainAPI() {
                 "Referer" to embedUrl,
                 "Origin" to embedOrigin,
                 "x-embed-origin" to "desenflix.online",
+                "x-embed-parent" to embedUrl,
                 "x-embed-referer" to "$mainUrl/"
             )
 
@@ -237,7 +238,7 @@ class DesenFlixProvider : MainAPI() {
             val sessionCookies = mutableMapOf<String, String>()
             sessionCookies.putAll(detailsResp.cookies)
 
-            // 1b. Pre-încărcăm frameUrl ca browserul (pentru cookie-uri inițiale)
+            // 1b. Pre-încărcăm frameUrl ca browserul
             step = "1b-frame"
             val frameResp = app.get(
                 frameUrl,
@@ -262,10 +263,11 @@ class DesenFlixProvider : MainAPI() {
                 "Sec-Fetch-Mode" to "cors",
                 "Sec-Fetch-Site" to "same-origin",
                 "x-embed-origin" to "desenflix.online",
+                "x-embed-parent" to embedUrl,
                 "x-embed-referer" to "$mainUrl/"
             )
 
-            // 2. Challenge (body gol, exact ca în pow-DTx9PzuT.js)
+            // 2. Challenge
             step = "2-challenge"
             val challengeResp = app.post(
                 "$apiOrigin/api/videos/access/challenge",
