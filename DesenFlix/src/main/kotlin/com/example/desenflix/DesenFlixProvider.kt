@@ -191,7 +191,7 @@ class DesenFlixProvider : MainAPI() {
         return foundLink
     }
 
-    // ==================== BYSE NATIVE EXTRACTOR ====================
+    // ==================== BYSE NATIVE EXTRACTOR (DEBUG) ====================
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     private val ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -200,11 +200,23 @@ class DesenFlixProvider : MainAPI() {
         embedUrl: String,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
+        suspend fun debug(msg: String): Boolean {
+            callback(
+                newExtractorLink(
+                    source = "DEBUG",
+                    name = msg.take(120),
+                    url = "https://desenflix.online/"
+                )
+            )
+            return true
+        }
+
+        var step = "0-init"
         return try {
             val uri = URI(embedUrl)
             val embedOrigin = "${uri.scheme}://${uri.host}"
             val code = Regex("""/(?:e|d|v)/([a-zA-Z0-9]+)""").find(uri.path)?.groupValues?.getOrNull(1)
-                ?: return false
+                ?: return debug("ERR: Nu am gasit codul video in $embedUrl")
 
             val baseHeaders = mapOf(
                 "User-Agent" to ua,
@@ -215,11 +227,10 @@ class DesenFlixProvider : MainAPI() {
                 "x-embed-referer" to "$mainUrl/"
             )
 
-            // 1. Details -> aflăm domeniul real de API (ex: https://ahetxy.org)
-            val detailsResp = app.get(
-                "$embedOrigin/api/videos/$code/embed/details",
-                headers = baseHeaders
-            )
+            // 1. Details
+            step = "1-details"
+            val detailsResp = app.get("$embedOrigin/api/videos/$code/embed/details", headers = baseHeaders)
+            if (detailsResp.code != 200) return debug("$step HTTP ${detailsResp.code}: ${detailsResp.text}")
             val detailsJson = JSONObject(detailsResp.text)
             val frameUrl = detailsJson.optString("embed_frame_url").ifEmpty { embedUrl }
             val apiUri = URI(frameUrl)
@@ -236,18 +247,21 @@ class DesenFlixProvider : MainAPI() {
 
             val sessionCookies = mutableMapOf<String, String>()
 
-            // 2. Challenge -> nonce pentru semnare ECDSA
+            // 2. Challenge
+            step = "2-challenge"
             val challengeResp = app.post(
                 "$apiOrigin/api/videos/access/challenge",
                 headers = apiHeaders,
                 requestBody = "{}".toRequestBody(jsonMediaType)
             )
+            if (challengeResp.code != 200) return debug("$step HTTP ${challengeResp.code}: ${challengeResp.text}")
             sessionCookies.putAll(challengeResp.cookies)
             val challengeJson = JSONObject(challengeResp.text)
             val challengeId = challengeJson.getString("challenge_id")
             val nonce = challengeJson.getString("nonce")
 
-            // 3. Attest -> semnăm nonce-ul cu o cheie EC P-256 și primim fingerprint-ul
+            // 3. Attest
+            step = "3-attest"
             val keyPairGen = KeyPairGenerator.getInstance("EC")
             keyPairGen.initialize(ECGenParameterSpec("secp256r1"))
             val keyPair = keyPairGen.generateKeyPair()
@@ -306,6 +320,7 @@ class DesenFlixProvider : MainAPI() {
                 cookies = sessionCookies,
                 requestBody = attestBody.toString().toRequestBody(jsonMediaType)
             )
+            if (attestResp.code != 200) return debug("$step HTTP ${attestResp.code}: ${attestResp.text}")
             sessionCookies.putAll(attestResp.cookies)
             val attestJson = JSONObject(attestResp.text)
             val viewerId = attestJson.getString("viewer_id")
@@ -320,23 +335,28 @@ class DesenFlixProvider : MainAPI() {
                 put("confidence", attestJson.optDouble("confidence", 0.9))
             }
 
-            // 4. Captcha (POST) -> luăm pow_nonce, pow_difficulty, pow_token
+            // 4. Captcha
+            step = "4-captcha"
             val captchaResp = app.post(
                 "$apiOrigin/api/videos/$code/embed/captcha",
                 headers = apiHeaders,
                 cookies = sessionCookies,
                 requestBody = "{}".toRequestBody(jsonMediaType)
             )
+            if (captchaResp.code != 200) return debug("$step HTTP ${captchaResp.code}: ${captchaResp.text}")
             sessionCookies.putAll(captchaResp.cookies)
             val captchaJson = JSONObject(captchaResp.text)
             val powNonce = captchaJson.getString("pow_nonce")
             val powDifficulty = captchaJson.getInt("pow_difficulty")
             val powToken = captchaJson.getString("pow_token")
 
-            // 5. Rezolvăm Proof-of-Work
-            val solution = solveBysePow(powNonce, powDifficulty) ?: return false
+            // 5. PoW
+            step = "5-pow"
+            val solution = solveBysePow(powNonce, powDifficulty)
+                ?: return debug("$step: nu am gasit solutie (diff=$powDifficulty)")
 
-            // 6. Verify -> obținem x-captcha-token
+            // 6. Verify
+            step = "6-verify"
             val verifyBody = JSONObject().apply {
                 put("pow_token", powToken)
                 put("solution", solution)
@@ -348,27 +368,30 @@ class DesenFlixProvider : MainAPI() {
                 cookies = sessionCookies,
                 requestBody = verifyBody.toString().toRequestBody(jsonMediaType)
             )
+            if (verifyResp.code != 200) return debug("$step HTTP ${verifyResp.code}: ${verifyResp.text}")
             sessionCookies.putAll(verifyResp.cookies)
             val captchaToken = JSONObject(verifyResp.text).getString("token")
 
-            // 7. Playback -> cerem payload-ul criptat AES-256-GCM
+            // 7. Playback
+            step = "7-playback"
             val playbackHeaders = apiHeaders + mapOf("x-captcha-token" to captchaToken)
-            val playbackBody = JSONObject().apply {
-                put("fingerprint", fingerprintObj)
-            }
+            val playbackBody = JSONObject().apply { put("fingerprint", fingerprintObj) }
             val playbackResp = app.post(
                 "$apiOrigin/api/videos/$code/embed/playback",
                 headers = playbackHeaders,
                 cookies = sessionCookies,
                 requestBody = playbackBody.toString().toRequestBody(jsonMediaType)
             )
+            if (playbackResp.code != 200) return debug("$step HTTP ${playbackResp.code}: ${playbackResp.text}")
             val playbackObj = JSONObject(playbackResp.text).getJSONObject("playback")
 
-            // 8. Decriptăm AES-256-GCM și scoatem master.m3u8
-            val decrypted = decryptBysePlayback(playbackObj) ?: return false
+            // 8. Decrypt
+            step = "8-decrypt"
+            val decrypted = decryptBysePlayback(playbackObj)
+                ?: return debug("$step: decrypt AES-GCM a esuat")
             val m3u8Url = Regex("""https?://[^"'\s\\]+\.m3u8[^"'\s\\]*""")
                 .find(decrypted)?.value?.replace("\\/", "/")
-                ?: return false
+                ?: return debug("$step: nu e m3u8 in JSON: $decrypted")
 
             var emitted = false
             M3u8Helper.generateM3u8(
@@ -381,8 +404,7 @@ class DesenFlixProvider : MainAPI() {
             }
             emitted
         } catch (e: Exception) {
-            android.util.Log.e("DesenFlix", "Byse native error: ${e.message}")
-            false
+            debug("EXC la $step: ${e.javaClass.simpleName} - ${e.message}")
         }
     }
 
