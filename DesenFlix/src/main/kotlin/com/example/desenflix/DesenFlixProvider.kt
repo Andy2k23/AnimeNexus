@@ -385,11 +385,9 @@ class DesenFlixProvider : MainAPI() {
             if (playbackResp.code != 200) return false
             val playbackObj = JSONObject(playbackResp.text).getJSONObject("playback")
 
-            // 8. Decrypt
+            // 8. Decrypt + unescape \u0026 -> &
             val decrypted = decryptBysePlayback(playbackObj) ?: return false
-            val m3u8Url = Regex("""https?://[^"'\s\\]+\.m3u8[^"'\s\\]*""")
-                .find(decrypted)?.value?.replace("\\/", "/")
-                ?: return false
+            val m3u8Url = extractM3u8Url(decrypted) ?: return false
 
             val streamHeaders = mapOf(
                 "User-Agent" to ua,
@@ -408,7 +406,6 @@ class DesenFlixProvider : MainAPI() {
                 callback(link)
             }
 
-            // Fallback direct HLS dacă M3u8Helper nu a putut parsa master.m3u8
             if (!emitted) {
                 callback(
                     newExtractorLink(
@@ -428,6 +425,25 @@ class DesenFlixProvider : MainAPI() {
             android.util.Log.e("DesenFlix", "Byse native error: ${e.message}")
             false
         }
+    }
+
+    private fun extractM3u8Url(decrypted: String): String? {
+        try {
+            val json = JSONObject(decrypted)
+            val sources = json.optJSONArray("sources")
+            if (sources != null) {
+                for (i in 0 until sources.length()) {
+                    val url = sources.optJSONObject(i)?.optString("url").orEmpty()
+                    if (url.contains(".m3u8")) return url
+                }
+            }
+        } catch (_: Exception) {
+        }
+        val unescaped = decrypted
+            .replace("\\u0026", "&")
+            .replace("\\u003d", "=")
+            .replace("\\/", "/")
+        return Regex("""https?://[^"'\s]+\.m3u8[^"'\s]*""").find(unescaped)?.value
     }
 
     private fun decryptBysePlayback(playback: JSONObject): String? {
