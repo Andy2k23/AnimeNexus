@@ -175,12 +175,10 @@ class DesenFlixProvider : MainAPI() {
 
         var foundLink = false
 
-        // 1. Extractor nativ Byse (cu Domain Lock + Attestation + PoW + AES-256-GCM)
         if (extractByseNative(embedUrl, callback)) {
             foundLink = true
         }
 
-        // 2. Fallback pe extractorii standard (pentru alte servere non-Byse)
         if (!foundLink) {
             loadExtractor(embedUrl, "$mainUrl/", subtitleCallback) { link ->
                 foundLink = true
@@ -191,7 +189,7 @@ class DesenFlixProvider : MainAPI() {
         return foundLink
     }
 
-    // ==================== BYSE NATIVE EXTRACTOR (DEBUG) ====================
+    // ==================== BYSE NATIVE EXTRACTOR ====================
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     private val ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -204,7 +202,7 @@ class DesenFlixProvider : MainAPI() {
             callback(
                 newExtractorLink(
                     source = "DEBUG",
-                    name = msg.take(120),
+                    name = msg.take(140),
                     url = "https://desenflix.online/"
                 )
             )
@@ -227,7 +225,7 @@ class DesenFlixProvider : MainAPI() {
                 "x-embed-referer" to "$mainUrl/"
             )
 
-            // 1. Details
+            // 1. Details -> aflăm domeniul real de API
             step = "1-details"
             val detailsResp = app.get("$embedOrigin/api/videos/$code/embed/details", headers = baseHeaders)
             if (detailsResp.code != 200) return debug("$step HTTP ${detailsResp.code}: ${detailsResp.text}")
@@ -236,25 +234,46 @@ class DesenFlixProvider : MainAPI() {
             val apiUri = URI(frameUrl)
             val apiOrigin = "${apiUri.scheme}://${apiUri.host}"
 
+            val sessionCookies = mutableMapOf<String, String>()
+            sessionCookies.putAll(detailsResp.cookies)
+
+            // 1b. Pre-încărcăm frameUrl ca browserul (pentru cookie-uri inițiale)
+            step = "1b-frame"
+            val frameResp = app.get(
+                frameUrl,
+                headers = mapOf(
+                    "User-Agent" to ua,
+                    "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    "Referer" to embedUrl,
+                    "Sec-Fetch-Dest" to "iframe",
+                    "Sec-Fetch-Mode" to "navigate",
+                    "Sec-Fetch-Site" to "cross-site"
+                )
+            )
+            sessionCookies.putAll(frameResp.cookies)
+
             val apiHeaders = mapOf(
                 "User-Agent" to ua,
-                "Accept" to "application/json, text/plain, */*",
+                "Accept" to "*/*",
+                "Accept-Language" to "en-US,en;q=0.9,ro;q=0.8",
                 "Referer" to frameUrl,
                 "Origin" to apiOrigin,
+                "Sec-Fetch-Dest" to "empty",
+                "Sec-Fetch-Mode" to "cors",
+                "Sec-Fetch-Site" to "same-origin",
                 "x-embed-origin" to "desenflix.online",
                 "x-embed-referer" to "$mainUrl/"
             )
 
-            val sessionCookies = mutableMapOf<String, String>()
-
-            // 2. Challenge
+            // 2. Challenge (body gol, exact ca în pow-DTx9PzuT.js)
             step = "2-challenge"
             val challengeResp = app.post(
                 "$apiOrigin/api/videos/access/challenge",
                 headers = apiHeaders,
-                requestBody = "{}".toRequestBody(jsonMediaType)
+                cookies = sessionCookies,
+                requestBody = "".toRequestBody(null)
             )
-            if (challengeResp.code != 200) return debug("$step HTTP ${challengeResp.code}: ${challengeResp.text}")
+            if (challengeResp.code != 200) return debug("$step ($apiOrigin) HTTP ${challengeResp.code}: ${challengeResp.text}")
             sessionCookies.putAll(challengeResp.cookies)
             val challengeJson = JSONObject(challengeResp.text)
             val challengeId = challengeJson.getString("challenge_id")
