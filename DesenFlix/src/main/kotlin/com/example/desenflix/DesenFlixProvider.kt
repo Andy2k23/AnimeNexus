@@ -234,12 +234,15 @@ class DesenFlixProvider : MainAPI() {
                 "x-embed-referer" to "$mainUrl/"
             )
 
+            val sessionCookies = mutableMapOf<String, String>()
+
             // 2. Challenge -> nonce pentru semnare ECDSA
             val challengeResp = app.post(
                 "$apiOrigin/api/videos/access/challenge",
                 headers = apiHeaders,
                 requestBody = "{}".toRequestBody(jsonMediaType)
             )
+            sessionCookies.putAll(challengeResp.cookies)
             val challengeJson = JSONObject(challengeResp.text)
             val challengeId = challengeJson.getString("challenge_id")
             val nonce = challengeJson.getString("nonce")
@@ -300,27 +303,37 @@ class DesenFlixProvider : MainAPI() {
             val attestResp = app.post(
                 "$apiOrigin/api/videos/access/attest",
                 headers = apiHeaders,
+                cookies = sessionCookies,
                 requestBody = attestBody.toString().toRequestBody(jsonMediaType)
             )
+            sessionCookies.putAll(attestResp.cookies)
             val attestJson = JSONObject(attestResp.text)
+            val viewerId = attestJson.getString("viewer_id")
+            val deviceId = attestJson.getString("device_id")
+            sessionCookies["byse_viewer_id"] = viewerId
+            sessionCookies["byse_device_id"] = deviceId
+
             val fingerprintObj = JSONObject().apply {
                 put("token", attestJson.getString("token"))
-                put("viewer_id", attestJson.getString("viewer_id"))
-                put("device_id", attestJson.getString("device_id"))
+                put("viewer_id", viewerId)
+                put("device_id", deviceId)
                 put("confidence", attestJson.optDouble("confidence", 0.9))
             }
 
-            // 4. Captcha -> luăm pow_nonce, pow_difficulty, pow_token
-            val captchaResp = app.get(
+            // 4. Captcha (POST) -> luăm pow_nonce, pow_difficulty, pow_token
+            val captchaResp = app.post(
                 "$apiOrigin/api/videos/$code/embed/captcha",
-                headers = apiHeaders
+                headers = apiHeaders,
+                cookies = sessionCookies,
+                requestBody = "{}".toRequestBody(jsonMediaType)
             )
+            sessionCookies.putAll(captchaResp.cookies)
             val captchaJson = JSONObject(captchaResp.text)
             val powNonce = captchaJson.getString("pow_nonce")
             val powDifficulty = captchaJson.getInt("pow_difficulty")
             val powToken = captchaJson.getString("pow_token")
 
-            // 5. Rezolvăm Proof-of-Work (algoritmul din pow-DTx9PzuT.js)
+            // 5. Rezolvăm Proof-of-Work
             val solution = solveBysePow(powNonce, powDifficulty) ?: return false
 
             // 6. Verify -> obținem x-captcha-token
@@ -332,8 +345,10 @@ class DesenFlixProvider : MainAPI() {
             val verifyResp = app.post(
                 "$apiOrigin/api/videos/$code/embed/captcha/verify",
                 headers = apiHeaders,
+                cookies = sessionCookies,
                 requestBody = verifyBody.toString().toRequestBody(jsonMediaType)
             )
+            sessionCookies.putAll(verifyResp.cookies)
             val captchaToken = JSONObject(verifyResp.text).getString("token")
 
             // 7. Playback -> cerem payload-ul criptat AES-256-GCM
@@ -344,6 +359,7 @@ class DesenFlixProvider : MainAPI() {
             val playbackResp = app.post(
                 "$apiOrigin/api/videos/$code/embed/playback",
                 headers = playbackHeaders,
+                cookies = sessionCookies,
                 requestBody = playbackBody.toString().toRequestBody(jsonMediaType)
             )
             val playbackObj = JSONObject(playbackResp.text).getJSONObject("playback")
@@ -379,14 +395,12 @@ class DesenFlixProvider : MainAPI() {
             b64UrlDecode(keyPartsJson.getString(it))
         }
 
-        // Cele 2 părți de câte 16 bytes formează cheia AES-256 (32 bytes)
         val sixteenByteParts = decodedParts.filter { it.size == 16 }
         val candidates = mutableListOf<ByteArray>()
         if (sixteenByteParts.size >= 2) {
             candidates.add(sixteenByteParts[0] + sixteenByteParts[1])
             candidates.add(sixteenByteParts[1] + sixteenByteParts[0])
         }
-        // Fallback: primele 2 părți concatenate (dacă structura e diferită)
         if (decodedParts.size >= 2 && decodedParts[0].size + decodedParts[1].size == 32) {
             candidates.add(decodedParts[0] + decodedParts[1])
         }
@@ -397,7 +411,6 @@ class DesenFlixProvider : MainAPI() {
                 cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, iv))
                 return String(cipher.doFinal(payload), Charsets.UTF_8)
             } catch (_: Exception) {
-                // Încearcă următoarea combinație
             }
         }
         return null
