@@ -206,28 +206,43 @@ class FilmeBroProvider : MainAPI() {
 
         serverIndices.amap { index ->
             try {
-                val rawResponse = app.post(
+                val commonHeaders = mapOf(
+                    "Referer" to data,
+                    "Origin" to mainUrl,
+                    "X-Requested-With" to "XMLHttpRequest",
+                    "Accept" to "text/html, application/json"
+                )
+
+                // 1. Încearcă form-data (standard WordPress admin-ajax)
+                var rawResponse = app.post(
                     url = ajaxUrl,
                     data = mapOf(
                         "post_id" to postId,
                         "player_index" to index.toString()
                     ),
-                    headers = mapOf(
-                        "Referer" to data,
-                        "Origin" to mainUrl,
-                        "X-Requested-With" to "XMLHttpRequest",
-                        "Accept" to "text/html, application/json"
-                    ),
+                    headers = commonHeaders,
                     interceptor = cfKiller
                 ).text
 
-                val normalized = rawResponse.replace("\\/", "/")
-                val iframeSrc = Jsoup.parse(normalized).selectFirst("iframe")?.attr("src")?.trim()
-                    ?.ifBlank { null }
-                    ?: Regex("""https?://[^\s"'<>]+/(?:e|embed|mwi|v)/[^\s"'<>]+""").find(normalized)?.value
-                    ?: return@amap
+                var iframeSrc = extractIframeUrl(rawResponse)
 
-                // 1. Subtitrare din query param (?sub=...)
+                // 2. Fallback JSON exact ca în data-post-value dacă nu a venit iframe
+                if (iframeSrc.isNullOrBlank()) {
+                    rawResponse = app.post(
+                        url = ajaxUrl,
+                        json = mapOf(
+                            "post_id" to postId,
+                            "player_index" to index
+                        ),
+                        headers = commonHeaders,
+                        interceptor = cfKiller
+                    ).text
+                    iframeSrc = extractIframeUrl(rawResponse)
+                }
+
+                if (iframeSrc.isNullOrBlank()) return@amap
+
+                // Subtitrare pasată în query (?sub=...)
                 Regex("""[?&]sub=([^&]+)""").find(iframeSrc)?.groupValues?.getOrNull(1)?.let { rawSub ->
                     val subUrl = URLDecoder.decode(rawSub, "UTF-8")
                     if (subUrl.startsWith("http") && addedSubs.add(subUrl)) {
@@ -235,7 +250,7 @@ class FilmeBroProvider : MainAPI() {
                     }
                 }
 
-                // 2. Extracție directă Vidmoly
+                // Vidmoly direct
                 if (iframeSrc.contains("vidmoly.", ignoreCase = true)) {
                     val vidmolyHtml = app.get(
                         url = iframeSrc,
@@ -258,7 +273,7 @@ class FilmeBroProvider : MainAPI() {
                     }
                 }
 
-                // 3. Extractoare globale (StreamPlay etc.) pe URL-ul original
+                // Încearcă mai întâi extractoarele globale direct pe iframeSrc
                 var foundLinkForServer = false
                 loadExtractor(iframeSrc, "$mainUrl/", subtitleCallback) { link ->
                     foundLinkForServer = true
@@ -266,20 +281,16 @@ class FilmeBroProvider : MainAPI() {
                     callback(link)
                 }
 
-                // 4. Delegă dinamic către extractoarele Byse instalate (inclusiv din StreamPlay)
-                if (!foundLinkForServer && (
-                        iframeSrc.contains("byse", ignoreCase = true) ||
-                        iframeSrc.contains("bxpway", ignoreCase = true) ||
-                        iframeSrc.contains("ahetxy", ignoreCase = true)
-                    )
-                ) {
+                // Server 2 (Byse / byselapuix / ahetxy / bxpway) -> delegare dinamică spre StreamPlay
+                if (!foundLinkForServer && isByseLike(iframeSrc)) {
                     val code = Regex("""/(?:e|mwi|d|v)/([a-zA-Z0-9]+)""")
                         .find(iframeSrc)?.groupValues?.getOrNull(1)
 
                     if (code != null) {
-                        val byseExtractors = extractorApis.filter {
-                            it.name.contains("byse", ignoreCase = true) ||
-                            it.mainUrl.contains("byse", ignoreCase = true)
+                        val byseExtractors = extractorApis.filter { api ->
+                            val n = api.name.lowercase()
+                            val u = api.mainUrl.lowercase()
+                            n.contains("byse") || u.contains("byse") || n.contains("f16px") || u.contains("f16px")
                         }
 
                         for (extractor in byseExtractors) {
@@ -301,14 +312,15 @@ class FilmeBroProvider : MainAPI() {
                             }
                         }
 
-                        // Fallback pe mirror-urile cunoscute prin loadExtractor
+                        // Fallback pe mirror-uri cunoscute
                         if (!foundLinkForServer) {
-                            val fallbackMirrors = listOf(
+                            val mirrors = listOf(
                                 "https://bysevepoin.com/e/$code",
                                 "https://bysekoze.com/e/$code",
-                                "https://byselapuix.com/e/$code"
+                                "https://bysebuho.com/e/$code",
+                                "https://byse.sx/e/$code"
                             )
-                            for (mirrorUrl in fallbackMirrors) {
+                            for (mirrorUrl in mirrors) {
                                 if (foundLinkForServer) break
                                 loadExtractor(mirrorUrl, "$mainUrl/", subtitleCallback) { link ->
                                     foundLinkForServer = true
@@ -325,5 +337,21 @@ class FilmeBroProvider : MainAPI() {
         }
 
         return foundAnyLink.get()
+    }
+
+    private fun extractIframeUrl(rawResponse: String): String? {
+        val normalized = rawResponse.replace("\\/", "/")
+        val iframe = Jsoup.parse(normalized).selectFirst("iframe")
+        return iframe?.attr("src")?.trim()?.ifBlank { null }
+            ?: iframe?.attr("data-src")?.trim()?.ifBlank { null }
+            ?: Regex("""https?://[^\s"'<>]+/(?:e|embed|mwi|v)/[^\s"'<>]+""").find(normalized)?.value
+    }
+
+    private fun isByseLike(url: String): Boolean {
+        val lower = url.lowercase()
+        return lower.contains("byse") ||
+            lower.contains("bxpway") ||
+            lower.contains("ahetxy") ||
+            lower.contains("f16px")
     }
 }
