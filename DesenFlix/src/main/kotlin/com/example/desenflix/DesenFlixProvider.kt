@@ -2,11 +2,14 @@ package com.example.desenflix
 
 import android.util.Base64
 import com.lagradost.cloudstream3.*
+import com.lagradost.cloudstream3.LoadResponse.Companion.addImdbId
+import com.lagradost.cloudstream3.LoadResponse.Companion.addMalId
 import com.lagradost.cloudstream3.utils.*
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.math.BigInteger
 import java.net.URI
@@ -15,9 +18,11 @@ import java.security.KeyPairGenerator
 import java.security.Signature
 import java.security.interfaces.ECPublicKey
 import java.security.spec.ECGenParameterSpec
+import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
+import kotlin.math.abs
 
 class DesenFlixProvider : MainAPI() {
     override var mainUrl = "https://desenflix.online"
@@ -36,6 +41,9 @@ class DesenFlixProvider : MainAPI() {
         "$mainUrl/filme-dublate/page/" to "Filme Dublate",
         "$mainUrl/anime/page/" to "Anime"
     )
+
+    private val imdbCache = ConcurrentHashMap<String, String>()
+    private val malCache = ConcurrentHashMap<String, Int>()
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val url = if (page == 1) request.data.removeSuffix("page/") else "${request.data}$page/"
@@ -98,11 +106,18 @@ class DesenFlixProvider : MainAPI() {
         val recommendations = document.select(".dfx-rel-grid a.dfx-pc")
             .mapNotNull { it.toSearchResult() }
 
+        val isAnime = url.contains("/anime/", ignoreCase = true) ||
+            tags?.any { it.equals("Anime", ignoreCase = true) } == true
+
+        // Extragem direct din HTML (0 ms): IMDb ID și titlul original (alternateName)
+        val (pageImdbId, alternateName) = extractSchemaAndLinks(document)
+
         val episodeElements = document.select("#dfx-episodes details.dfx-episode-card")
 
         return if (episodeElements.isNotEmpty()) {
             val episodes = mutableListOf<Episode>()
             var currentSeason = 1
+            var firstEmbedUrl: String? = null
 
             document.select("#dfx-episodes > *").forEach { el ->
                 when {
@@ -113,6 +128,7 @@ class DesenFlixProvider : MainAPI() {
                     el.hasClass("dfx-episode-card") -> {
                         val embedUrl = el.attr("data-src").trim()
                         if (embedUrl.isNotEmpty()) {
+                            if (firstEmbedUrl == null) firstEmbedUrl = embedUrl
                             val summaryText = el.selectFirst("summary")?.text()?.trim().orEmpty()
                             val dataTitle = el.attr("data-title").trim()
                             val epNum = Regex("""Episodul\s+(\d+)""", RegexOption.IGNORE_CASE)
@@ -136,7 +152,17 @@ class DesenFlixProvider : MainAPI() {
                 }
             }
 
-            newTvSeriesLoadResponse(title, url, TvType.TvSeries, episodes) {
+            val cleanTitle = cleanTitleForLookup(title)
+            val slugTitle = extractTitleFromEmbedSlug(firstEmbedUrl)
+            val imdbId = pageImdbId ?: lookupImdbId(alternateName ?: cleanTitle, slugTitle, year, isMovie = false)
+            val malId = if (isAnime) lookupMalId(alternateName ?: cleanTitle, slugTitle, year) else null
+
+            newTvSeriesLoadResponse(
+                title,
+                url,
+                if (isAnime) TvType.Anime else TvType.TvSeries,
+                episodes
+            ) {
                 this.posterUrl = poster
                 this.backgroundPosterUrl = backgroundPoster
                 this.plot = description
@@ -144,12 +170,18 @@ class DesenFlixProvider : MainAPI() {
                 this.score = score
                 this.tags = tags
                 this.recommendations = recommendations
+                if (!imdbId.isNullOrBlank()) addImdbId(imdbId)
+                if (malId != null) addMalId(malId)
             }
         } else {
             val movieEmbed = document.selectFirst("iframe#dfx-main-player")
                 ?.let { it.attr("data-dfx-player-src").ifEmpty { it.attr("src") } }
                 ?.trim()
                 ?: return null
+
+            val cleanTitle = cleanTitleForLookup(title)
+            val slugTitle = extractTitleFromEmbedSlug(movieEmbed)
+            val imdbId = pageImdbId ?: lookupImdbId(alternateName ?: cleanTitle, slugTitle, year, isMovie = true)
 
             newMovieLoadResponse(title, url, TvType.Movie, "$url|$movieEmbed") {
                 this.posterUrl = poster
@@ -159,8 +191,176 @@ class DesenFlixProvider : MainAPI() {
                 this.score = score
                 this.tags = tags
                 this.recommendations = recommendations
+                if (!imdbId.isNullOrBlank()) addImdbId(imdbId)
             }
         }
+    }
+
+    // ==================== METADATA EXTRACTION (SKIP INTRO) ====================
+
+    private fun extractSchemaAndLinks(document: Document): Pair<String?, String?> {
+        var imdbId: String? = null
+        var alternateName: String? = null
+
+        // 1. Direct din .dfx-media-links (ex. https://www.imdb.com/title/tt0417299/)
+        val imdbHref = document.selectFirst(".dfx-media-links a[href*=imdb.com/title/]")?.attr("href")
+        if (!imdbHref.isNullOrBlank()) {
+            imdbId = Regex("""tt\d+""").find(imdbHref)?.value
+        }
+
+        // 2. Din JSON-LD #dfx-media-schema (alternateName + sameAs)
+        val schemaText = document.selectFirst("script#dfx-media-schema")?.data()?.trim()
+        if (!schemaText.isNullOrBlank()) {
+            try {
+                val json = JSONObject(schemaText)
+                alternateName = json.optString("alternateName").trim().ifEmpty { null }
+                if (imdbId == null) {
+                    val sameAs = json.optJSONArray("sameAs")
+                    if (sameAs != null) {
+                        for (i in 0 until sameAs.length()) {
+                            val link = sameAs.optString(i)
+                            if (link.contains("imdb.com/title/")) {
+                                imdbId = Regex("""tt\d+""").find(link)?.value
+                                if (imdbId != null) break
+                            }
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        return imdbId to alternateName
+    }
+
+    private fun cleanTitleForLookup(raw: String): String {
+        return raw
+            .replace(Regex("""\((?:Dublat|Subtitrat)[^)]*\)""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""\b(?:Dublat|Subtitrat)\s+[îi]n\s+Rom[âa]n[ăa]\b""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""\s+"""), " ")
+            .trim(' ', '-', '–', ':')
+    }
+
+    private fun extractTitleFromEmbedSlug(embedUrl: String?): String? {
+        if (embedUrl.isNullOrBlank()) return null
+        val slug = Regex("""/(?:e|d|v)/[a-zA-Z0-9]+/([^/?#]+)""")
+            .find(embedUrl)?.groupValues?.getOrNull(1)
+            ?: return null
+
+        val cut = slug
+            .replace(Regex("""(?i)[-_](?:s\d+e\d+|ep(?:isod(?:ul)?)?[-_]?\d+|\d+x\d+|sezon(?:ul)?[-_]?\d+).*$"""), "")
+            .replace(Regex("""(?i)[-_](?:dublat|subtitrat|romana|ro|hd|720p|1080p).*$"""), "")
+            .replace(Regex("""[-_]+"""), " ")
+            .trim()
+
+        return cut.takeIf { it.length >= 3 }
+    }
+
+    private suspend fun lookupImdbId(
+        pageTitle: String,
+        slugTitle: String?,
+        year: Int?,
+        isMovie: Boolean
+    ): String? {
+        val cacheKey = "${slugTitle ?: pageTitle}|$year|$isMovie"
+        imdbCache[cacheKey]?.let { return it.ifEmpty { null } }
+
+        val queries = listOfNotNull(pageTitle, slugTitle)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+
+        for (q in queries) {
+            try {
+                val encoded = URLEncoder.encode(q, "UTF-8").replace("+", "%20")
+                val resp = app.get(
+                    "https://v3.sg.media-imdb.com/suggestion/x/$encoded.json",
+                    timeout = 3L
+                )
+                if (resp.code != 200) continue
+                val items = JSONObject(resp.text).optJSONArray("d") ?: continue
+
+                var fallbackId: String? = null
+                for (i in 0 until items.length()) {
+                    val item = items.optJSONObject(i) ?: continue
+                    val id = item.optString("id")
+                    if (!id.startsWith("tt")) continue
+
+                    val qid = item.optString("qid")
+                    val typeMatches = if (isMovie) {
+                        qid.equals("movie", true) || qid.equals("tvMovie", true)
+                    } else {
+                        qid.equals("tvSeries", true) || qid.equals("tvMiniSeries", true)
+                    }
+                    if (!typeMatches) continue
+
+                    val itemYear = item.optInt("y", -1)
+                    if (year != null && itemYear > 0 && abs(itemYear - year) <= 1) {
+                        imdbCache[cacheKey] = id
+                        return id
+                    }
+                    if (fallbackId == null) fallbackId = id
+                }
+
+                if (fallbackId != null) {
+                    imdbCache[cacheKey] = fallbackId
+                    return fallbackId
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        imdbCache[cacheKey] = ""
+        return null
+    }
+
+    private suspend fun lookupMalId(
+        pageTitle: String,
+        slugTitle: String?,
+        year: Int?
+    ): Int? {
+        val cacheKey = "${slugTitle ?: pageTitle}|$year"
+        malCache[cacheKey]?.let { return it.takeIf { id -> id > 0 } }
+
+        val queries = listOfNotNull(pageTitle, slugTitle)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+
+        for (q in queries) {
+            try {
+                val encoded = URLEncoder.encode(q, "UTF-8")
+                val resp = app.get(
+                    "https://api.jikan.moe/v4/anime?q=$encoded&limit=5",
+                    timeout = 3L
+                )
+                if (resp.code != 200) continue
+                val data = JSONObject(resp.text).optJSONArray("data") ?: continue
+
+                var fallbackId: Int? = null
+                for (i in 0 until data.length()) {
+                    val item = data.optJSONObject(i) ?: continue
+                    val id = item.optInt("mal_id", -1)
+                    if (id <= 0) continue
+
+                    val itemYear = item.optInt("year", -1)
+                    if (year != null && itemYear > 0 && abs(itemYear - year) <= 1) {
+                        malCache[cacheKey] = id
+                        return id
+                    }
+                    if (fallbackId == null) fallbackId = id
+                }
+
+                if (fallbackId != null) {
+                    malCache[cacheKey] = fallbackId
+                    return fallbackId
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        malCache[cacheKey] = -1
+        return null
     }
 
     override suspend fun loadLinks(
